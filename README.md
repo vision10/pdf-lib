@@ -140,6 +140,8 @@ See [CHANGELOG.md](CHANGELOG.md) for version-by-version detail.
   - [Read Viewer Preferences](#read-viewer-preferences)
   - [Draw SVG Paths](#draw-svg-paths)
   - [Draw SVG](#draw-svg)
+  - [Draw Tables](#draw-tables)
+  - [Read and Edit Tables](#read-and-edit-tables)
 - [Deno Usage](#deno-usage)
 - [Complete Examples](#complete-examples)
 - [Installation](#installation)
@@ -185,6 +187,8 @@ See [CHANGELOG.md](CHANGELOG.md) for version-by-version detail.
 - Draw Vector Graphics
 - Draw SVG Paths
 - Draw full SVG documents (`drawSvg` / `embedSvg`)
+- Draw tables (automatic column widths, text wrapping, merged cells, page breaks)
+- Read and edit the tables of existing PDFs
 - Extract page contents (text, images, vector graphics)
 - Optional content / PDF layer visibility
 - Measure width and height of text
@@ -1643,6 +1647,93 @@ page.drawSvg(pdfSvg);
 const pdfBytes = await pdfDoc.save();
 ```
 
+### Draw Tables
+
+```js
+import {
+  PDFDocument,
+  StandardFonts,
+  TextAlignment,
+  grayscale,
+} from 'pdf-lib';
+
+const pdfDoc = await PDFDocument.create();
+const bold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+const page = pdfDoc.addPage();
+
+// Columns are as wide as their content needs, and text wraps in its cell
+const table = page.drawTable(
+  [
+    ['Product', 'Quantity', 'Price'],
+    ['Gloves, lined, for temperatures down to -20 °C', 2, '14.00'],
+    ['Boots', 1, '87.00'],
+    [{ content: 'Total', colSpan: 2, font: bold }, '115.00'],
+  ],
+  {
+    x: 50,
+    y: 750, // the top of the table
+    width: 400,
+    columns: [{}, { alignment: TextAlignment.Center }, { alignment: TextAlignment.Right }],
+    headerStyle: { font: bold, backgroundColor: grayscale(0.9) },
+  },
+);
+
+// Continue below the table
+table.page.drawText('Thank you!', { x: 50, y: table.y - 30 });
+
+// Rows can be objects, and a long table continues on new pages,
+// with its header repeated on each of them
+const rows = orders.map(({ id, customer }) => ({ id, customer }));
+page.drawTable(rows, {
+  x: 50,
+  y: table.y - 60,
+  columns: [
+    { key: 'id', header: '#', width: 40 },
+    { key: 'customer', header: 'Customer' },
+  ],
+  continuationText: 'Continues on next page',
+});
+
+const pdfBytes = await pdfDoc.save();
+```
+
+A cell can be a string, a number, an image, `{ text, link }`, a list of
+those, or `{ content, colSpan, rowSpan, ...style }`. Styles are set on the
+table, a column, the header rows, every second row, a row or a cell.
+
+### Read and Edit Tables
+
+A PDF does not store tables, only lines and text: `getTables` recognises
+tables from their rules.
+
+```js
+import { PDFDocument } from 'pdf-lib';
+
+const pdfDoc = await PDFDocument.load(existingPdfBytes);
+const page = pdfDoc.getPage(0);
+
+const [table] = page.getTables();
+
+// [['Product', 'Quantity', 'Price'], ['Gloves', '2', '14.00'], ...]
+console.log(table.getText());
+
+// Replace the text of a cell: the old text is removed from the page,
+// and the new text takes its place, size and color
+table.getCell(1, 2).setText('15.00');
+
+// Add a row below the table
+table.appendRow(['Scarf', 1, '12.00']);
+
+const pdfBytes = await pdfDoc.save();
+```
+
+- A table needs rules to be found. With horizontal rules only, its columns are
+  guessed from the gaps in its text.
+- New text is drawn with the font you pass, or the font of the page: the font
+  of the text it replaces cannot be reused.
+- The size of rows and columns cannot be changed, and rows cannot be inserted
+  or removed: nothing in a PDF says what should move to make room.
+
 ## Deno Usage
 
 `pdf-lib` fully supports the exciting new [Deno](https://deno.land/) runtime! All of the [usage examples](#usage-examples) work in Deno. The only thing you need to do is change the imports for `pdf-lib` and `fontkit` to use CDN URLs, because Deno requires all modules to be referenced via URLs.
@@ -2151,6 +2242,7 @@ Check out [MAINTAINERSHIP.md](docs/MAINTAINERSHIP.md) for details on how this re
 - [`pdfmake`](https://github.com/bpampuch/pdfmake) is a PDF generation library for the browser.
 - [`hummus`](https://github.com/galkahana/HummusJS) is a PDF generation and modification library for Node environments. `hummus` is a Node wrapper around a [C++ library](https://github.com/galkahana/PDF-Writer), so it doesn't work in many JavaScript environments - like the Browser or React Native.
 - [`react-native-pdf-lib`](https://github.com/Hopding/react-native-pdf-lib) is a PDF generation and modification library for React Native environments. `react-native-pdf-lib` is a wrapper around [C++](https://github.com/galkahana/PDF-Writer) and [Java](https://github.com/TomRoush/PdfBox-Android) libraries.
+- [`pdf-lib-table`](https://github.com/nash-browns/pdf-lib-table) and [`pdf-lib-draw-table`](https://github.com/MP70/pdf-lib-draw-table) are table add-ons for `pdf-lib`. `PDFPage.drawTable` covers what they offer, as part of this library. The XFA specification's table layout is where `colSpan: -1` comes from.
 - [`pdfassembler`](https://github.com/DevelopingMagic/pdfassembler) is a PDF generation and modification library for Node and the browser. It requires some knowledge about the logical structure of PDF documents to use.
 
 ## Git History Rewrite

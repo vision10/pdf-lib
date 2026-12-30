@@ -69,4 +69,8 @@ export type LiteralStringOperand = { type: 'string'; bytes: Uint8Array };
 export type ContentStreamOperation = {
   name: string;
   args: ContentStreamOperand[];
+  /** Offset of the first operand (or of the operator) in the parsed bytes. */
+  start: number;
+  /** Offset just past the operator. */
+  end: number;
 };

@@ -50,6 +50,7 @@ import {
   PDFRef,
   PDFDict,
   PDFArray,
+  PDFRawStream,
 } from '../core';
 import {
   assertEachIs,
@@ -66,6 +67,10 @@ import {
 import { drawSvg } from './svg';
 import { extractPageContents } from './extraction/extractPageContents';
 import { PdfAsset } from './extraction/types';
+import { paintTable } from './table/draw';
+import PDFTable from './table/PDFTable';
+import { planTable } from './table/layout';
+import { DrawnTable, PDFPageDrawTableOptions, TableRow } from './table/options';
 
 /**
  * Represents a single page of a [[PDFDocument]].
@@ -1731,6 +1736,149 @@ export default class PDFPage {
       borderOverprint: options.borderOverprint,
       overprintMode: options.overprintMode,
     });
+  }
+
+  /**
+   * Draw a table on this page. Columns are sized from their content, text is
+   * wrapped, and a table that does not fit continues on new pages that are
+   * inserted after this one, with its header rows repeated. For example:
+   * ```js
+   * import { rgb, grayscale, TextAlignment } from 'pdf-lib'
+   *
+   * const bold = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
+   *
+   * const table = page.drawTable(
+   *   [
+   *     ['Product', 'Quantity', 'Price'],
+   *     ['Gloves', 2, '14.00'],
+   *     ['Boots', 1, '87.00'],
+   *     [{ content: 'Total', colSpan: 2 }, '115.00'],
+   *   ],
+   *   {
+   *     x: 50,
+   *     y: 750, // the top of the table
+   *     width: 400,
+   *     columns: [{}, {}, { alignment: TextAlignment.Right }],
+   *     headerStyle: { font: bold, backgroundColor: grayscale(0.9) },
+   *     borderColor: rgb(0.2, 0.2, 0.2),
+   *   },
+   * )
+   *
+   * // Continue below the table, on the page where it ends
+   * table.page.drawText('Thank you!', { x: 50, y: table.y - 30 })
+   * ```
+   *
+   * Rows can also be objects, when the columns have keys:
+   * ```js
+   * page.drawTable([{ name: 'Gloves', price: '14.00' }], {
+   *   columns: [
+   *     { key: 'name', header: 'Product' },
+   *     { key: 'price', header: 'Price', width: 60 },
+   *   ],
+   * })
+   * ```
+   *
+   * Nothing is drawn if the table is invalid or cannot fit.
+   *
+   * @param rows The rows of the table, from top to bottom.
+   * @param options The options to be used when drawing the table.
+   * @returns Where the table was drawn.
+   */
+  drawTable(
+    rows: TableRow[],
+    options: PDFPageDrawTableOptions = {},
+  ): DrawnTable {
+    assertIs(rows, 'rows', [Array]);
+    assertOrUndefined(options.x, 'options.x', ['number']);
+    assertOrUndefined(options.y, 'options.y', ['number']);
+    assertOrUndefined(options.width, 'options.width', ['number']);
+    assertOrUndefined(options.columns, 'options.columns', [Array]);
+    assertOrUndefined(options.headerRows, 'options.headerRows', ['number']);
+    assertOrUndefined(options.borderWidth, 'options.borderWidth', ['number']);
+    assertOrUndefined(options.borderColor, 'options.borderColor', [
+      [Object, 'Color'],
+    ]);
+    assertOrUndefined(options.borderRadius, 'options.borderRadius', ['number']);
+    assertOrUndefined(options.pageBreaks, 'options.pageBreaks', ['boolean']);
+    assertOrUndefined(options.topMargin, 'options.topMargin', ['number']);
+    assertOrUndefined(options.bottomMargin, 'options.bottomMargin', ['number']);
+    assertOrUndefined(options.rightMargin, 'options.rightMargin', ['number']);
+
+    const position = { x: options.x ?? this.x, y: options.y ?? this.y };
+    const plan = planTable(this, rows, options, position);
+    return paintTable(this, plan, options);
+  }
+
+  /**
+   * Find the tables that are already drawn on this page. For example:
+   * ```js
+   * const [table] = page.getTables()
+   *
+   * console.log(table.getText()) // [['Product', 'Price'], ['Gloves', '14.00']]
+   *
+   * table.getCell(1, 1).setText('15.00')
+   * table.appendRow(['Boots', '87.00'])
+   * ```
+   *
+   * A PDF does not store tables: it stores lines and text. Tables are
+   * recognised from their rules, so a table needs at least horizontal rules to
+   * be found. See [[PDFTable]] for what can be changed.
+   *
+   * Text drawn since this document was created or loaded can only be read
+   * after `await pdfDoc.flush()`.
+   *
+   * @returns The tables of this page, from top to bottom.
+   */
+  getTables(): PDFTable[] {
+    return PDFTable.findAll(this);
+  }
+
+  /**
+   * > **NOTE:** You probably don't want to call this method directly. It is
+   * > used to remove content from a page.
+   *
+   * Replace everything painted on this page with the given content stream.
+   * The content streams it replaces are deleted from the document, unless
+   * another page uses them too.
+   *
+   * @param contents The operators of the new content stream.
+   */
+  replaceContents(contents: Uint8Array): void {
+    assertIs(contents, 'contents', [[Uint8Array, 'Uint8Array']]);
+    const { context } = this.doc;
+
+    const usedElsewhere = new Set<PDFRef>();
+    for (const page of this.doc.getPages()) {
+      if (page === this) continue;
+      const raw = page.node.get(PDFName.Contents);
+      const resolved = context.lookup(raw);
+      if (resolved instanceof PDFArray) {
+        for (let idx = 0, len = resolved.size(); idx < len; idx++) {
+          const ref = resolved.get(idx);
+          if (ref instanceof PDFRef) usedElsewhere.add(ref);
+        }
+      } else if (raw instanceof PDFRef) {
+        usedElsewhere.add(raw);
+      }
+    }
+
+    const { Contents } = this.node.normalizedEntries();
+    for (let idx = 0, len = Contents?.size() ?? 0; idx < len; idx++) {
+      const ref = Contents!.get(idx);
+      const stream = Contents!.lookup(idx);
+      // Other content streams, like the ones that save and restore the
+      // graphics state around a page, are shared by the whole document.
+      const isOwn =
+        stream instanceof PDFRawStream || stream === this.contentStream;
+      if (ref instanceof PDFRef && isOwn && !usedElsewhere.has(ref)) {
+        context.delete(ref);
+      }
+    }
+
+    const ref = context.register(context.flateStream(contents));
+    this.node.set(PDFName.Contents, context.obj([ref]));
+    this.contentStream = undefined;
+    this.contentStreamRef = undefined;
   }
 
   getFont(): [PDFFont, PDFName] {

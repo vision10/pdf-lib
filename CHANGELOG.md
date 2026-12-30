@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `PDFPage.drawTable` draws a table. Columns without a `width` are sized
+  from their content, text wraps in its cell or is cut with an ellipsis,
+  and cells can span rows and columns, hold images and links, and take
+  styles from the table, column, header, row or cell. A table that does not
+  fit continues on pages inserted after its page, with the header rows
+  repeated. It returns where the table was drawn. Nothing is drawn when the
+  table is invalid or cannot fit.
+- `PDFPage.getTables` finds the tables already drawn on a page from their
+  rules, and returns them as `PDFTable`: `getText()` reads the cells,
+  `getCell(row, column).setText()` and `clear()` replace or remove the
+  text of a cell in the page content, and `appendRow()` adds a row below
+  the table. Text painted by a form XObject can be read but not changed.
+- `PDFPage.replaceContents` replaces the content streams of a page.
+- `parseContentStream` reports the `start` and `end` offset of each
+  operation.
+
 - `PDFDocument.embedSeparation` embeds a Separation (spot) color space.
   `tint()` returns a color that drawing methods paint with a named
   colorant (`PANTONE 123 C`, `CutContour`, varnish, ...). The alternate

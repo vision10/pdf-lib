@@ -109,3 +109,22 @@ export class InvalidMaxLengthError extends Error {
     super(msg);
   }
 }
+
+export class InvalidTableError extends Error {
+  constructor(reason: string) {
+    super(`Invalid table: ${reason}`);
+  }
+}
+
+export class TableOverflowError extends Error {
+  constructor(what: string, needed: number, available: number) {
+    const msg = `${what} needs a height of ${needed.toFixed(2)}, but only ${available.toFixed(2)} is available`;
+    super(msg);
+  }
+}
+
+export class TableEditError extends Error {
+  constructor(reason: string) {
+    super(`Cannot edit table: ${reason}`);
+  }
+}

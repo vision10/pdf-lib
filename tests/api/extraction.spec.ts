@@ -22,6 +22,16 @@ describe('parseContentStream', () => {
     });
   });
 
+  it('records where each operation is in the content stream', () => {
+    const source =
+      'q\n/F1 12 Tf  BT (a) Tj\nBI /W 1 ID \x00 EI\n[(b) -20] TJ ET';
+    const bytes = Uint8Array.from(source, (char) => char.charCodeAt(0));
+    const ops = parseContentStream(bytes);
+    expect(
+      ops.map((op: ContentStreamOperation) => source.slice(op.start, op.end)),
+    ).toEqual(['q', '/F1 12 Tf', 'BT', '(a) Tj', '[(b) -20] TJ', 'ET']);
+  });
+
   it('parses TJ arrays', () => {
     const bytes = new TextEncoder().encode('[(Hello) -20 (World)] TJ');
     const ops = parseContentStream(bytes);

@@ -33,10 +33,12 @@ class ContentStreamParser {
   parse(): ContentStreamOperation[] {
     const operations: ContentStreamOperation[] = [];
     let args: ContentStreamOperand[] = [];
+    let start = -1;
 
     while (!this.done()) {
       this.skipWhitespaceAndComments();
       if (this.done()) break;
+      if (start === -1) start = this.idx;
 
       const byte = this.peek();
 
@@ -91,11 +93,13 @@ class ContentStreamParser {
       if (op === 'BI') {
         this.skipInlineImage();
         args = [];
+        start = -1;
         continue;
       }
 
-      operations.push({ name: op, args });
+      operations.push({ name: op, args, start, end: this.idx });
       args = [];
+      start = -1;
     }
 
     return operations;
