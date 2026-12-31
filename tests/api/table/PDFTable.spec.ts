@@ -1,15 +1,25 @@
 import {
+  InvalidTableError,
   PDFContentStream,
   PDFDocument,
   PDFPage,
   PDFRawStream,
   StandardFonts,
   TableEditError,
+  concatTransformationMatrix,
+  popGraphicsState,
+  pushGraphicsState,
   TableOverflowError,
   TableRow,
   TextAlignment,
   rgb,
 } from '../../../src/index';
+import fs from 'fs';
+import {
+  forgetPageContent,
+  readPageContent,
+} from '../../../src/api/table/content';
+import { GlyphWidths } from '../../../src/api/table/fontMetrics';
 
 const ROWS: TableRow[] = [
   ['Product', 'Qty', 'Price'],
@@ -32,9 +42,9 @@ const OPTIONS = {
 const reload = async (pdfDoc: PDFDocument) =>
   PDFDocument.load(await pdfDoc.save());
 
-const setup = async (draw: (page: PDFPage, pdfDoc: PDFDocument) => void) => {
+const setup = async (draw: (page: PDFPage, pdfDoc: PDFDocument) => unknown) => {
   const created = await PDFDocument.create();
-  draw(created.addPage([600, 800]), created);
+  await draw(created.addPage([600, 800]), created);
   const pdfDoc = await reload(created);
   return { pdfDoc, page: pdfDoc.getPage(0) };
 };
@@ -437,5 +447,380 @@ describe('PDFTable.appendRow()', () => {
 
     free.appendRow(['a']);
     expect(free.getRowCount()).toBe(3);
+  });
+
+  it('ignores shapes with very many segments', async () => {
+    const pdfDoc = await PDFDocument.create();
+    const page = pdfDoc.addPage([600, 800]);
+    const operators = ['0 0 m'];
+    for (let idx = 0; idx < 200000; idx++) {
+      operators.push(`${idx % 300} ${(idx * 7) % 300} l`);
+    }
+    operators.push('f');
+    page.replaceContents(new TextEncoder().encode(operators.join('\n')));
+    expect(page.getTables()).toHaveLength(0);
+  });
+
+  it('keeps the baseline when the new text has another font', async () => {
+    const { pdfDoc, page } = await setup((p) => p.drawTable(ROWS, OPTIONS));
+    const courier = await pdfDoc.embedFont(StandardFonts.Courier);
+    const before = (await textRuns(page)).find((run) => run.text === 'Gloves')!;
+
+    page.getTables()[0].getCell(1, 0).setText('Mittens', { font: courier });
+    const after = (await textRuns(page)).find((run) => run.text === 'Mittens')!;
+    expect(after.y).toBeCloseTo(before.y, 2);
+    expect(after.x).toBeCloseTo(before.x, 2);
+  });
+
+  it('reads colors that are set in a named color space', async () => {
+    const pdfDoc = await PDFDocument.create();
+    const page = pdfDoc.addPage([600, 800]);
+    page.drawTable(
+      [
+        ['a', 'b'],
+        ['c', 'd'],
+      ],
+      { x: 50, y: 700 },
+    );
+    await pdfDoc.flush();
+
+    // The same table, with its text colored the way most producers do it.
+    const { bytes } = readPageContent(page);
+    const content = new TextDecoder('latin1')
+      .decode(bytes)
+      .replace(/0 0 0 rg(?=[^]*?Tj)/g, '/DeviceRGB cs 1 0 0 sc');
+    expect(content).toContain('/DeviceRGB cs 1 0 0 sc');
+    page.replaceContents(Uint8Array.from(content, (c) => c.charCodeAt(0)));
+
+    const cell = page.getTables()[0].getCell(1, 1);
+    expect(cell.getText()).toBe('d');
+    cell.setText('e');
+    await pdfDoc.flush();
+    const run = readPageContent(page).runs.find((r) => r.text === 'e')!;
+    expect(run.color).toEqual(rgb(1, 0, 0));
+  });
+
+  it('inserts a row and draws the table again', async () => {
+    const { pdfDoc, page } = await setup((p) => {
+      p.drawText('Above', { x: 50, y: 750 });
+      p.drawTable(ROWS, OPTIONS);
+      p.drawText('Below', { x: 50, y: 300 });
+    });
+    const [table] = page.getTables();
+    const before = table.getBounds();
+    table.insertRow(2, ['Scarf', 5, '12.00']);
+
+    expect(table.getRowCount()).toBe(6);
+    expect(table.getText()[2]).toEqual(['Scarf', '5', '12.00']);
+    // It keeps its place and its columns, and grows downwards.
+    const after = table.getBounds();
+    expect(after.x).toBeCloseTo(before.x);
+    expect(after.y + after.height).toBeCloseTo(before.y + before.height);
+    expect(after.height).toBeGreaterThan(before.height);
+    expect(table.getColumnWidths()).toEqual([120, 60, 60]);
+
+    const again = (await reload(pdfDoc)).getPage(0);
+    const [found] = again.getTables();
+    expect(found.getText()).toEqual([
+      ['Product', 'Qty', 'Price'],
+      ['Gloves', '2', '14.00'],
+      ['Scarf', '5', '12.00'],
+      ['Boots', '1', '87.00'],
+      ['', '3', '9.50'],
+      ['Total', '', '115.00'],
+    ]);
+    expect(found.getCell(3, 0).rowSpan).toBe(2);
+    expect(found.getCell(5, 0).colSpan).toBe(2);
+    // What is around the table is still there.
+    const texts = (await textRuns(again)).map((run) => run.text);
+    expect(texts).toContain('Above');
+    expect(texts).toContain('Below');
+    // The new cells are aligned like the ones above them.
+    const { runs } = readPageContent(again);
+    const right = (text: string) => {
+      const run = runs.find((r) => r.text === text)!;
+      return run.x + run.width;
+    };
+    expect(right('12.00')).toBeCloseTo(right('14.00'), 0);
+  });
+
+  it('makes a cell that covers rows longer when a row is inserted in it', async () => {
+    const { page } = await setup((p) => p.drawTable(ROWS, OPTIONS));
+    const [table] = page.getTables();
+    table.insertRow(3, [7, '1.00']);
+    expect(table.getCell(2, 0).rowSpan).toBe(3);
+    expect(table.getText()[3]).toEqual(['', '7', '1.00']);
+  });
+
+  it('removes a row and draws the table again', async () => {
+    const { pdfDoc, page } = await setup((p) => p.drawTable(ROWS, OPTIONS));
+    const [table] = page.getTables();
+    const before = table.getBounds();
+    table.removeRow(1);
+    expect(table.getRowCount()).toBe(4);
+    expect(table.getBounds().height).toBeLessThan(before.height);
+    // A cell that covers the removed row gets shorter, and keeps its text.
+    table.removeRow(1);
+    expect(table.getCell(1, 0).rowSpan).toBe(1);
+
+    const [found] = (await reload(pdfDoc)).getPage(0).getTables();
+    expect(found.getText()).toEqual([
+      ['Product', 'Qty', 'Price'],
+      ['Boots', '3', '9.50'],
+      ['Total', '', '115.00'],
+    ]);
+    expect(() => table.removeRow(7)).toThrow(InvalidTableError);
+  });
+
+  it('changes the widths of the columns', async () => {
+    const { pdfDoc, page } = await setup((p) => p.drawTable(ROWS, OPTIONS));
+    const [table] = page.getTables();
+    table.setColumnWidths([200, 50, 80]);
+    expect(table.getColumnWidths()).toEqual([200, 50, 80]);
+    expect(() => table.setColumnWidths([200, 50])).toThrow(InvalidTableError);
+
+    const [found] = (await reload(pdfDoc)).getPage(0).getTables();
+    const widths = found.getColumnWidths();
+    expect(widths[0]).toBeCloseTo(200, 0);
+    expect(widths[2]).toBeCloseTo(80, 0);
+    expect(found.getText()[1]).toEqual(['Gloves', '2', '14.00']);
+  });
+
+  it('keeps the backgrounds of cells when the table is drawn again', async () => {
+    const { pdfDoc, page } = await setup((p) =>
+      p.drawTable(ROWS, {
+        ...OPTIONS,
+        headerStyle: { backgroundColor: rgb(0.8, 0.9, 1) },
+      }),
+    );
+    page.getTables()[0].removeRow(1);
+    const again = (await reload(pdfDoc)).getPage(0);
+    const fills = readPageContent(again).shapes.filter(
+      (shape) => shape.kind === 'fill' && shape.y2 - shape.y1 > 3,
+    );
+    expect(fills).toHaveLength(3);
+    expect(fills[0].color).toEqual(rgb(0.8, 0.9, 1));
+  });
+
+  it('replaces the cells of a table that is drawn again', async () => {
+    const { page } = await setup((p) => p.drawTable(ROWS, OPTIONS));
+    const [table] = page.getTables();
+    const cell = table.getCell(1, 0);
+    table.removeRow(4);
+    expect(() => cell.getText()).toThrow(TableEditError);
+    expect(table.getCell(1, 0).getText()).toBe('Gloves');
+    table.getCell(1, 0).setText('Mittens');
+    expect(table.getCell(1, 0).getText()).toBe('Mittens');
+  });
+
+  it('does not draw a table again over other content', async () => {
+    const { page } = await setup((p) => {
+      const drawn = p.drawTable(ROWS, OPTIONS);
+      p.drawText('Right below', { x: 50, y: drawn.y - 12 });
+    });
+    const [table] = page.getTables();
+    const before = drawnOn(page);
+    expect(() => table.insertRow(1, ['a', 'b', 'c'])).toThrow(TableEditError);
+    expect(() => table.setColumnWidths([120, 60, 300])).not.toThrow();
+    expect(drawnOn(page)).not.toBe(before);
+    expect(table.getRowCount()).toBe(5);
+  });
+
+  it('does not draw a table with images again', async () => {
+    const { page } = await setup((p, doc) => {
+      const jpg = fs.readFileSync(
+        'assets/images/cat_riding_unicorn_resized.jpg',
+      );
+      return doc.embedJpg(new Uint8Array(jpg)).then((image) => {
+        p.drawTable(
+          [
+            ['a', { image, width: 30 }],
+            ['c', 'd'],
+          ],
+          { x: 50, y: 700 },
+        );
+      });
+    });
+    const [table] = page.getTables();
+    expect(() => table.removeRow(1)).toThrow(TableEditError);
+  });
+
+  it('removes a table and leaves what is around it', async () => {
+    const { pdfDoc, page } = await setup((p) => {
+      p.drawText('Above', { x: 50, y: 750 });
+      p.drawTable(ROWS, {
+        ...OPTIONS,
+        headerStyle: { backgroundColor: rgb(0.8, 0.9, 1) },
+      });
+      p.drawText('Below', { x: 50, y: 300 });
+      p.drawLine({ start: { x: 50, y: 280 }, end: { x: 300, y: 280 } });
+    });
+    const [table] = page.getTables();
+    table.remove();
+    expect(page.getTables()).toHaveLength(0);
+    expect(() => table.appendRow(['a'])).toThrow(TableEditError);
+
+    const again = (await reload(pdfDoc)).getPage(0);
+    expect((await textRuns(again)).map((run) => run.text)).toEqual([
+      'Above',
+      'Below',
+    ]);
+    const { shapes } = readPageContent(again);
+    expect(shapes).toHaveLength(1);
+    expect(shapes[0].kind).toBe('stroke');
+  });
+
+  it('reads and edits a table that is turned on its page', async () => {
+    const { pdfDoc, page } = await setup((p) => {
+      p.drawText('Upright text', { x: 50, y: 750 });
+      p.pushOperators(
+        pushGraphicsState(),
+        concatTransformationMatrix(0, 1, -1, 0, 450, 50),
+      );
+      p.drawTable(
+        [
+          ['Name', 'Value'],
+          ['alpha', '1'],
+          ['beta', '2'],
+        ],
+        {
+          x: 0,
+          y: 300,
+          width: 200,
+          columns: [{}, { alignment: TextAlignment.Right }],
+        },
+      );
+      p.pushOperators(popGraphicsState());
+    });
+    const [table] = page.getTables();
+    expect(table.getRotation()).toBe(90);
+    expect(table.getText()).toEqual([
+      ['Name', 'Value'],
+      ['alpha', '1'],
+      ['beta', '2'],
+    ]);
+    // On the page, the table is taller than it is wide.
+    const bounds = table.getBounds();
+    expect(bounds.height).toBeCloseTo(200);
+    expect(bounds.width).toBeLessThan(100);
+    expect(bounds.x).toBeCloseTo(150);
+    expect(bounds.y).toBeCloseTo(50);
+
+    table.getCell(1, 1).setText('100');
+    table.appendRow(['gamma', '3']);
+    expect(() => table.removeRow(1)).toThrow(TableEditError);
+
+    const [found] = (await reload(pdfDoc)).getPage(0).getTables();
+    expect(found.getRotation()).toBe(90);
+    expect(found.getText()).toEqual([
+      ['Name', 'Value'],
+      ['alpha', '100'],
+      ['beta', '2'],
+      ['gamma', '3'],
+    ]);
+  });
+
+  it('reads text that is not painted only when there is no other', async () => {
+    const pdfDoc = await PDFDocument.create();
+    const page = pdfDoc.addPage([600, 800]);
+    page.drawTable(
+      [
+        ['a', 'b'],
+        ['c', ''],
+      ],
+      { x: 50, y: 700, width: 200 },
+    );
+    await pdfDoc.flush();
+    const [table] = page.getTables();
+    const [, [first, second]] = [0, 1].map((row) =>
+      [0, 1].map((column) => table.getCell(row, column).getBounds()),
+    );
+    const { bytes } = readPageContent(page);
+    const fontName = /\/(\S+) \d+ Tf/.exec(
+      new TextDecoder('latin1').decode(bytes),
+    )![1];
+    const hidden = (x: number, y: number, text: string) =>
+      `BT 3 Tr /${fontName} 10 Tf ${x} ${y} Td (${text}) Tj 0 Tr ET\n`;
+    const extra =
+      hidden(first.x + 4, first.y + 6, 'ghost') +
+      hidden(second.x + 4, second.y + 6, 'scanned');
+    page.replaceContents(
+      Uint8Array.from([...bytes, ...new TextEncoder().encode(extra)]),
+    );
+
+    const [found] = page.getTables();
+    expect(found.getCell(1, 0).getText()).toBe('c');
+    expect(found.getCell(1, 1).getText()).toBe('scanned');
+  });
+
+  it('goes on reading a page from where it stopped, with the same result', async () => {
+    const { page } = await setup((p) => {
+      p.drawTable(ROWS, OPTIONS);
+      p.drawText('Below', { x: 50, y: 300 });
+    });
+    const [table] = page.getTables();
+    const plain = (content: ReturnType<typeof readPageContent>) =>
+      JSON.stringify({
+        bytes: Array.from(content.bytes),
+        operations: content.operations.map(({ name, start, end }) => [
+          name,
+          start,
+          end,
+        ]),
+        runs: content.runs,
+        rules: content.rules,
+        shapes: content.shapes,
+      });
+    const check = () => {
+      const incremental = plain(readPageContent(page));
+      forgetPageContent(page);
+      expect(incremental).toBe(plain(readPageContent(page)));
+    };
+
+    table.getCell(1, 0).setText('Mittens');
+    check();
+    table.getCell(4, 2).clear();
+    page.drawText('More', { x: 300, y: 300 });
+    check();
+    table.appendRow(['Hat', 1, '5.00']);
+    page.drawLine({ start: { x: 50, y: 100 }, end: { x: 300, y: 100 } });
+    check();
+    table.removeRow(2);
+    check();
+    table.remove();
+    check();
+  });
+
+  it('reads the widths of Type 3 fonts in their own units', async () => {
+    const { context } = await PDFDocument.create();
+    const font = context.obj({
+      Type: 'Font',
+      Subtype: 'Type3',
+      FontMatrix: [0.01, 0, 0, 0.01, 0, 0],
+      FirstChar: 65,
+      Widths: [50, 70],
+    });
+    const widths = GlyphWidths.forFontDict(font);
+    // Half of the font size, like a width of 500 in any other font.
+    expect(widths.widthOfCode(65)).toBeCloseTo(500);
+    expect(widths.widthOfCode(66)).toBeCloseTo(700);
+  });
+
+  it('inserts a row above the first one, looking like it', async () => {
+    const { page } = await setup((p) => p.drawTable(ROWS, OPTIONS));
+    const [table] = page.getTables();
+    table.insertRow(0, ['First', 'x', '0.50']);
+    expect(table.getText().slice(0, 2)).toEqual([
+      ['First', 'x', '0.50'],
+      ['Product', 'Qty', 'Price'],
+    ]);
+
+    await page.doc.flush();
+    const { runs } = readPageContent(page);
+    const right = (text: string) => {
+      const run = runs.find((r) => r.text === text)!;
+      return run.x + run.width;
+    };
+    expect(right('0.50')).toBeCloseTo(right('Price'), 0);
   });
 });

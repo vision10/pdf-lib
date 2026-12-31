@@ -1699,7 +1699,36 @@ const pdfBytes = await pdfDoc.save();
 
 A cell can be a string, a number, an image, `{ text, link }`, a list of
 those, or `{ content, colSpan, rowSpan, ...style }`. Styles are set on the
-table, a column, the header rows, every second row, a row or a cell.
+table, a column, the header rows, the footer rows, every second row, a row or
+a cell.
+
+```js
+page.drawTable(rows, {
+  x: 50,
+  // Without a `y`, the table starts below what is already on the page
+  columns: [
+    { key: 'product', header: 'Product', footer: 'Total' },
+    { key: 'price', header: 'Price', footer: '115.00' },
+  ],
+  // Header and footer rows are repeated on every page
+  headerStyle: { font: bold, border: { bottom: { width: 2 } } },
+  footerStyle: { font: bold },
+  // Cells can change the lines around them
+  alternateRowStyle: { border: { left: false, right: false } },
+  // Rows are kept whole, unless they are taller than a page
+  splitRows: true,
+  // Draw what every added page should have
+  onPageAdded: (newPage) => newPage.drawText('Price list', { x: 50, y: 800 }),
+});
+
+// Pieces of a line of text can have their own font, size, color or link
+page.drawTable([[{ text: ['Total: ', { text: '115.00', font: bold }] }]]);
+```
+
+- Without a `y`, a table starts where `page.moveTo` left off, or below what
+  is on the page, or at the top of an empty page.
+- A table that is given a width, or column widths, wider than the page makes
+  an empty page wider. On a page that already has content it throws.
 
 ### Read and Edit Tables
 
@@ -1724,6 +1753,15 @@ table.getCell(1, 2).setText('15.00');
 // Add a row below the table
 table.appendRow(['Scarf', 1, '12.00']);
 
+// Insert or remove rows, and change the widths of the columns.
+// The table is erased and drawn again in its place.
+table.insertRow(1, ['Hat', 1, '9.00']);
+table.removeRow(3);
+table.setColumnWidths([220, 60, 80]);
+
+// Or take the table off the page
+table.remove();
+
 const pdfBytes = await pdfDoc.save();
 ```
 
@@ -1731,8 +1769,14 @@ const pdfBytes = await pdfDoc.save();
   guessed from the gaps in its text.
 - New text is drawn with the font you pass, or the font of the page: the font
   of the text it replaces cannot be reused.
-- The size of rows and columns cannot be changed, and rows cannot be inserted
-  or removed: nothing in a PDF says what should move to make room.
+- `setText` and `appendRow` only add to the page. `insertRow`, `removeRow`
+  and `setColumnWidths` draw the whole table again, in `table.font` or the
+  font of the page, with the text, sizes, colors, alignments and backgrounds
+  it had. They throw when the table has images, or would grow over other
+  content.
+- A table that is turned on its page, like a landscape table on a portrait
+  page, is read as it reads: `table.getRotation()` tells how it is turned.
+  Its cells can be changed and rows appended, but it cannot be drawn again.
 
 ## Deno Usage
 

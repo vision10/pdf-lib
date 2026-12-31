@@ -67,6 +67,7 @@ import {
 import { drawSvg } from './svg';
 import { extractPageContents } from './extraction/extractPageContents';
 import { PdfAsset } from './extraction/types';
+import { contentBottom } from './table/content';
 import { paintTable } from './table/draw';
 import PDFTable from './table/PDFTable';
 import { planTable } from './table/layout';
@@ -1804,9 +1805,31 @@ export default class PDFPage {
     assertOrUndefined(options.bottomMargin, 'options.bottomMargin', ['number']);
     assertOrUndefined(options.rightMargin, 'options.rightMargin', ['number']);
 
-    const position = { x: options.x ?? this.x, y: options.y ?? this.y };
+    assertOrUndefined(options.footerRows, 'options.footerRows', ['number']);
+    assertOrUndefined(options.splitRows, 'options.splitRows', ['boolean']);
+    assertOrUndefined(options.onPageAdded, 'options.onPageAdded', [Function]);
+
+    const position = {
+      x: options.x ?? this.x,
+      y: options.y ?? this.defaultTableTop(options.topMargin ?? 50),
+    };
     const plan = planTable(this, rows, options, position);
     return paintTable(this, plan, options);
+  }
+
+  /**
+   * Where a table without a `y` starts: where `moveTo` left off, or else
+   * below what is on this page, or else at the top of it.
+   */
+  /** Whether `replaceContents` already gave this page its own content. */
+  private hasOwnContents = false;
+
+  private defaultTableTop(topMargin: number): number {
+    if (this.y !== 0) return this.y;
+    const bottom = contentBottom(this);
+    if (bottom !== undefined) return bottom;
+    const mediaBox = this.getMediaBox();
+    return mediaBox.y + mediaBox.height - topMargin;
   }
 
   /**
@@ -1847,8 +1870,11 @@ export default class PDFPage {
     assertIs(contents, 'contents', [[Uint8Array, 'Uint8Array']]);
     const { context } = this.doc;
 
+    // Looking at every page takes long in a large document, and is only
+    // needed once: the stream that is created here belongs to this page.
     const usedElsewhere = new Set<PDFRef>();
-    for (const page of this.doc.getPages()) {
+    const pages = this.hasOwnContents ? [] : this.doc.getPages();
+    for (const page of pages) {
       if (page === this) continue;
       const raw = page.node.get(PDFName.Contents);
       const resolved = context.lookup(raw);
@@ -1879,6 +1905,7 @@ export default class PDFPage {
     this.node.set(PDFName.Contents, context.obj([ref]));
     this.contentStream = undefined;
     this.contentStreamRef = undefined;
+    this.hasOwnContents = true;
   }
 
   getFont(): [PDFFont, PDFName] {

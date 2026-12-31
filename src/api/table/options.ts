@@ -16,9 +16,17 @@ export type TableCellPadding =
   | { top?: number; right?: number; bottom?: number; left?: number };
 
 /**
+ * A line on one side of a cell: `true` for the line of the table, `false`
+ * for no line, or a line of its own.
+ */
+export type TableCellBorder =
+  | boolean
+  | { width?: number; color?: Color; dashArray?: number[] };
+
+/**
  * Appearance of table cells. Styles cascade: the table's own style is
  * overridden by the column, then `alternateRowStyle`, then `headerStyle`,
- * then the row, then the cell.
+ * then `footerStyle`, then the row, then the cell.
  */
 export interface TableCellStyle {
   /** Defaults to the page's current font. */
@@ -43,11 +51,47 @@ export interface TableCellStyle {
    * with an ellipsis instead. Defaults to `true`.
    */
   wrap?: boolean;
+  /**
+   * The lines around the cell, where they should differ from the lines of
+   * the table: one value for the four sides, or one per side. Two cells share
+   * the line between them: a line that either of them asks for is drawn, and
+   * the widest wins. For example:
+   * ```js
+   * { border: false }                          // no lines around this cell
+   * { border: { bottom: { width: 2 } } }       // a thick line below it
+   * ```
+   * The outer lines of a table with a `borderRadius` cannot be changed.
+   */
+  border?:
+    | TableCellBorder
+    | {
+        top?: TableCellBorder;
+        right?: TableCellBorder;
+        bottom?: TableCellBorder;
+        left?: TableCellBorder;
+      };
+}
+
+/** A piece of a line of text with its own appearance. */
+export interface TableTextSpan {
+  text: string;
+  font?: PDFFont;
+  size?: number;
+  color?: Color;
+  /** A URL, or a page of the same document. */
+  link?: string | PDFPage;
 }
 
 /** Text with its own appearance. Set `link` to make it clickable. */
 export interface TableTextContent {
-  text: string;
+  /**
+   * Either the text, or the pieces of it that have their own appearance.
+   * The pieces follow each other on the same line and wrap together:
+   * ```js
+   * { text: ['Total: ', { text: '115.00', font: bold }] }
+   * ```
+   */
+  text: string | (string | TableTextSpan)[];
   font?: PDFFont;
   size?: number;
   color?: Color;
@@ -107,6 +151,8 @@ export interface TableColumn extends TableCellStyle {
   key?: string;
   /** When any column has a `header`, a header row is added to the table. */
   header?: TableCell;
+  /** When any column has a `footer`, a footer row is added to the table. */
+  footer?: TableCell;
   /** Fixed width. Columns without a width are sized from their content. */
   width?: number;
 }
@@ -114,11 +160,19 @@ export interface TableColumn extends TableCellStyle {
 export interface PDFPageDrawTableOptions extends TableCellStyle {
   /** Left edge of the table. */
   x?: number;
-  /** **Top** edge of the table: it grows downwards from here. */
+  /**
+   * **Top** edge of the table: it grows downwards from here. Defaults to the
+   * position set with `page.moveTo`. Without one, the table starts below
+   * what is already on the page, or at `topMargin` on an empty page.
+   */
   y?: number;
   /**
    * Total width. By default, the table is as wide as its content, up to
    * `rightMargin`.
+   *
+   * A table that is given a width, or column widths, that do not fit on the
+   * page makes an empty page wider. On a page that already has content it
+   * throws instead.
    */
   width?: number;
   columns?: TableColumn[];
@@ -129,6 +183,13 @@ export interface PDFPageDrawTableOptions extends TableCellStyle {
    */
   headerRows?: number;
   headerStyle?: TableCellStyle;
+  /**
+   * Number of rows, from the last one, that are footers. They are repeated at
+   * the bottom of the table on every page. Defaults to `0`, or to `1` when
+   * a row is built from `columns[].footer`.
+   */
+  footerRows?: number;
+  footerStyle?: TableCellStyle;
   /** Style of every second body row. */
   alternateRowStyle?: TableCellStyle;
 
@@ -150,6 +211,20 @@ export interface PDFPageDrawTableOptions extends TableCellStyle {
    * When `false`, a table that is too tall throws. Defaults to `true`.
    */
   pageBreaks?: boolean;
+  /**
+   * Let a row start on one page and end on the next. By default rows are
+   * kept whole, except the ones that are taller than a page. Rows joined by
+   * a `rowSpan`, and images, are never split.
+   */
+  splitRows?: boolean;
+  /**
+   * Called for every page that is inserted for the table, before the table
+   * is drawn on it. Use it to draw what every page should have:
+   * ```js
+   * onPageAdded: (page) => page.drawText('Price list', { x: 50, y: 800 })
+   * ```
+   */
+  onPageAdded?: (page: PDFPage) => void;
   /** Free space above the table on new pages. Defaults to `50`. */
   topMargin?: number;
   /** Free space below the table. Defaults to `50`. */

@@ -13,12 +13,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   styles from the table, column, header, row or cell. A table that does not
   fit continues on pages inserted after its page, with the header rows
   repeated. It returns where the table was drawn. Nothing is drawn when the
-  table is invalid or cannot fit.
+  table is invalid or cannot fit. Tables also have footer rows that are
+  repeated on every page (`footerRows`, `footerStyle`,
+  `columns[].footer`), lines that cells can change (`border`), text
+  whose pieces have their own appearance on one line
+  (`{ text: ['Total: ', { text: '115.00', font: bold }] }`), rows that are
+  split over pages when they are taller than a page or when `splitRows` is
+  set, and `onPageAdded` for what every added page should have. Without a
+  `y`, a table starts below what is on its page. A table that is given
+  widths that do not fit makes an empty page wider.
 - `PDFPage.getTables` finds the tables already drawn on a page from their
   rules, and returns them as `PDFTable`: `getText()` reads the cells,
   `getCell(row, column).setText()` and `clear()` replace or remove the
   text of a cell in the page content, and `appendRow()` adds a row below
-  the table. Text painted by a form XObject can be read but not changed.
+  the table. `insertRow()`, `removeRow()` and `setColumnWidths()` erase
+  the table and draw it again in its place, and `remove()` takes it off
+  the page. Tables that are turned on their page are read as they read
+  (`getRotation()`). Text painted by a form XObject can be read but not
+  changed.
 - `PDFPage.replaceContents` replaces the content streams of a page.
 - `parseContentStream` reports the `start` and `end` offset of each
   operation.

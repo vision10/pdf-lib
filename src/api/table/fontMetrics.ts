@@ -64,13 +64,21 @@ export class GlyphWidths {
       return new GlyphWidths(2, widths, numberOf(descendant, 'DW') ?? 1000);
     }
 
+    // The widths of a Type 3 font are in its own units, not in thousandths.
+    let scale = 1;
+    if (font.lookup(PDFName.of('Subtype')) === PDFName.of('Type3')) {
+      const matrix = font.lookup(PDFName.of('FontMatrix'));
+      const first = matrix instanceof PDFArray ? matrix.lookup(0) : undefined;
+      if (first instanceof PDFNumber) scale = Math.abs(first.asNumber()) * 1000;
+    }
+
     const firstChar = numberOf(font, 'FirstChar') ?? 0;
     const declared = font.lookup(PDFName.of('Widths'));
     if (declared instanceof PDFArray) {
       for (let idx = 0; idx < declared.size(); idx++) {
         const width = declared.lookup(idx);
         if (width instanceof PDFNumber) {
-          widths.set(firstChar + idx, width.asNumber());
+          widths.set(firstChar + idx, width.asNumber() * scale);
         }
       }
     }
@@ -94,7 +102,7 @@ export class GlyphWidths {
       if (widths.size === 0) missingWidth = 600;
     }
 
-    return new GlyphWidths(1, widths, missingWidth ?? 500);
+    return new GlyphWidths(1, widths, missingWidth ?? (scale === 1 ? 500 : 0));
   };
 
   private constructor(

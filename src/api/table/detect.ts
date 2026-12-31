@@ -1,5 +1,5 @@
 import type { Color } from '../colors';
-import type { PageContent, Rule, TextRun } from './content';
+import { PageContent, Rule, TextRun, turnContent } from './content';
 
 /** Rules this close are the same rule, or touch each other. */
 const TOLERANCE = 2;
@@ -23,6 +23,13 @@ export interface DetectedTable {
   verticals: boolean[];
   /** Whether a rule closes the table below its last row. */
   closed: boolean;
+  /** Whether a rule closes the table above its first row. */
+  hasTop: boolean;
+  /**
+   * Quarter turns, counter-clockwise, of the text of the table. Everything
+   * else here is in the space of `turnContent`, where the table is upright.
+   */
+  turns: number;
   borderWidth: number;
   borderColor: Color;
 }
@@ -35,31 +42,99 @@ interface Line {
   rule: Rule;
 }
 
-/** Find the tables of a page from its horizontal and vertical rules. */
-export const detectTables = ({ rules, runs }: PageContent): DetectedTable[] => {
+/**
+ * Find the tables of a page from its horizontal and vertical rules. A table
+ * whose text is turned is found with the page turned the other way.
+ */
+export const detectTables = (content: PageContent): DetectedTable[] => {
+  const directions = new Set([0]);
+  for (const run of content.runs) directions.add(run.direction);
+
+  const tables: DetectedTable[] = [];
+  for (const turns of Array.from(directions).sort()) {
+    const view = turnContent(content, turns);
+    for (const table of detectUpright(view)) {
+      if (directions.size === 1 || readsUpright(view, table, turns)) {
+        tables.push({ ...table, turns });
+      }
+    }
+  }
+  return tables;
+};
+
+/** Whether most of the text of a table reads from left to right. */
+const readsUpright = (
+  { runs }: PageContent,
+  { xs, ys }: DetectedTable,
+  turns: number,
+): boolean => {
+  const counts = [0, 0, 0, 0];
+  const [left, right] = [xs[0], xs[xs.length - 1]];
+  const [top, bottom] = [ys[0], ys[ys.length - 1]];
+  for (const run of runs) {
+    const inside =
+      run.x >= left - TOLERANCE &&
+      run.x <= right &&
+      run.y >= bottom - TOLERANCE &&
+      run.y <= top;
+    if (inside) counts[run.direction] += 1;
+  }
+  if (counts[0] < Math.max(...counts)) return false;
+  // What reads the same either way belongs to the page as it is.
+  return turns === 0 || counts[0] > counts[(4 - turns) % 4];
+};
+
+/** The first index whose value is not less than `target`. */
+const lowerBound = (sorted: number[], target: number): number => {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (sorted[middle] < target) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+};
+
+const detectUpright = ({ rules, runs }: PageContent): DetectedTable[] => {
   const lines = [...mergeRules(rules, true), ...mergeRules(rules, false)];
 
   // Rules that cross or touch belong to the same table.
   const parent = lines.map((_, idx) => idx);
-  const find = (idx: number): number =>
-    parent[idx] === idx ? idx : (parent[idx] = find(parent[idx]));
+  const find = (idx: number): number => {
+    let root = idx;
+    while (parent[root] !== root) root = parent[root];
+    while (parent[idx] !== root) [parent[idx], idx] = [root, parent[idx]];
+    return root;
+  };
+  // Only the vertical rules between the ends of a horizontal one can cross it.
+  const verticalIdx = lines
+    .map((_, idx) => idx)
+    .filter((idx) => !lines[idx].horizontal)
+    .sort((a, b) => lines[a].position - lines[b].position);
+  const verticalAt = verticalIdx.map((idx) => lines[idx].position);
   lines.forEach((h, i) => {
     if (!h.horizontal) return;
-    lines.forEach((v, j) => {
-      if (v.horizontal) return;
+    const last = h.to + TOLERANCE;
+    for (
+      let k = lowerBound(verticalAt, h.from - TOLERANCE);
+      k < verticalIdx.length && verticalAt[k] <= last;
+      k++
+    ) {
+      const j = verticalIdx[k];
+      const v = lines[j];
       const cross =
-        v.position >= h.from - TOLERANCE &&
-        v.position <= h.to + TOLERANCE &&
-        h.position >= v.from - TOLERANCE &&
-        h.position <= v.to + TOLERANCE;
+        h.position >= v.from - TOLERANCE && h.position <= v.to + TOLERANCE;
       if (cross) parent[find(i)] = find(j);
-    });
+    }
   });
 
   const groups = new Map<number, Line[]>();
   lines.forEach((line, idx) => {
     const root = find(idx);
-    groups.set(root, [...(groups.get(root) ?? []), line]);
+    const group = groups.get(root);
+    if (group) group.push(line);
+    else groups.set(root, [line]);
   });
 
   const tables: DetectedTable[] = [];
@@ -72,7 +147,12 @@ export const detectTables = ({ rules, runs }: PageContent): DetectedTable[] => {
       lonely.push(...group);
     }
   }
-  tables.push(...ruledTables(lonely, runs));
+  tables.push(
+    ...ruledTables(
+      lonely.filter((line) => line.horizontal),
+      runs,
+    ),
+  );
 
   return tables.sort((a, b) => b.ys[0] - a.ys[0] || a.xs[0] - b.xs[0]);
 };
@@ -127,7 +207,11 @@ const distinct = (values: number[]): number[] => {
  */
 const withEnds = (positions: number[], starts: number[], ends: number[]) => {
   const edges = distinct(positions);
-  for (const end of [Math.min(...starts), Math.max(...ends)]) {
+  // Not `Math.min(...starts)`: a page can have more rules than a call can
+  // take arguments.
+  const first = starts.reduce((a, b) => Math.min(a, b), Infinity);
+  const last = ends.reduce((a, b) => Math.max(a, b), -Infinity);
+  for (const end of [first, last]) {
     if (edges.every((edge) => Math.abs(edge - end) > TOLERANCE)) {
       edges.push(end);
     }
@@ -183,28 +267,33 @@ const gridTable = (
     return undefined;
   }
 
-  const covers = (
-    candidates: Line[],
-    position: number,
-    from: number,
-    to: number,
-  ) =>
+  // The rules on each edge of the grid, so that none is looked for twice.
+  const onEdges = (candidates: Line[], edges: number[]) =>
+    edges.map((edge) =>
+      candidates.filter((line) => Math.abs(line.position - edge) <= TOLERANCE),
+    );
+  const verticalsOn = onEdges(verticals, xs);
+  const horizontalsOn = onEdges(horizontals, ys);
+  const covers = (candidates: Line[], from: number, to: number) =>
     candidates.some(
       (line) =>
-        Math.abs(line.position - position) <= TOLERANCE &&
         Math.min(line.to, to) - Math.max(line.from, from) > (to - from) / 2,
     );
   const hasVertical = (row: number, edge: number) =>
-    covers(verticals, xs[edge], ys[row + 1], ys[row]) ||
+    covers(verticalsOn[edge], ys[row + 1], ys[row]) ||
     (framedOnly && edge > 0 && edge < columnCount);
   const hasHorizontal = (edge: number, column: number) =>
-    covers(horizontals, ys[edge], xs[column], xs[column + 1]);
+    covers(horizontalsOn[edge], xs[column], xs[column + 1]);
 
   // Slots that no rule separates are one cell.
   const slot = (row: number, column: number) => row * columnCount + column;
   const parent = Array.from({ length: rowCount * columnCount }, (_, i) => i);
-  const find = (idx: number): number =>
-    parent[idx] === idx ? idx : (parent[idx] = find(parent[idx]));
+  const find = (idx: number): number => {
+    let root = idx;
+    while (parent[root] !== root) root = parent[root];
+    while (parent[idx] !== root) [parent[idx], idx] = [root, parent[idx]];
+    return root;
+  };
   for (let row = 0; row < rowCount; row++) {
     for (let column = 0; column < columnCount; column++) {
       if (column > 0 && !hasVertical(row, column)) {
@@ -219,7 +308,9 @@ const gridTable = (
   const members = new Map<number, number[]>();
   parent.forEach((_, idx) => {
     const root = find(idx);
-    members.set(root, [...(members.get(root) ?? []), idx]);
+    const slots = members.get(root);
+    if (slots) slots.push(idx);
+    else members.set(root, [idx]);
   });
   const cells: DetectedCell[] = [];
   for (const slots of members.values()) {
@@ -251,9 +342,11 @@ const gridTable = (
     ys,
     cells: cells.sort((a, b) => a.row - b.row || a.column - b.column),
     verticals: xs.map((_, edge) =>
-      covers(verticals, xs[edge], ys[rowCount], ys[rowCount - 1]),
+      covers(verticalsOn[edge], ys[rowCount], ys[rowCount - 1]),
     ),
-    closed: covers(horizontals, ys[rowCount], xs[0], xs[columnCount]),
+    closed: covers(horizontalsOn[rowCount], xs[0], xs[columnCount]),
+    hasTop: covers(horizontalsOn[0], xs[0], xs[columnCount]),
+    turns: 0,
     ...borderOf(lines),
   };
 };
@@ -265,18 +358,29 @@ const gridTable = (
  */
 const ruledTables = (lines: Line[], runs: TextRun[]): DetectedTable[] => {
   const tables: DetectedTable[] = [];
-  const rest = lines.slice().sort((a, b) => b.position - a.position);
 
-  while (rest.length > 0) {
-    const [first] = rest;
-    const same = rest.filter(
-      (line) =>
-        Math.abs(line.from - first.from) <= TOLERANCE &&
-        Math.abs(line.to - first.to) <= TOLERANCE,
-    );
-    same.forEach((line) => rest.splice(rest.indexOf(line), 1));
+  // Rules that start and end at the same places are the rules of one table.
+  const cluster = (items: Line[], key: (line: Line) => number): Line[][] => {
+    const clusters: Line[][] = [];
+    let start = -Infinity;
+    for (const line of items.slice().sort((a, b) => key(a) - key(b))) {
+      if (key(line) - start > TOLERANCE) {
+        clusters.push([]);
+        start = key(line);
+      }
+      clusters[clusters.length - 1].push(line);
+    }
+    return clusters;
+  };
+  const sameEnds = cluster(lines, (line) => line.from).flatMap((group) =>
+    cluster(group, (line) => line.to),
+  );
+
+  for (const group of sameEnds) {
     // Two rules are more often a header and a footer than a table.
-    if (same.length < 3) continue;
+    if (group.length < 3) continue;
+    const same = group.sort((a, b) => b.position - a.position);
+    const [first] = same;
 
     const ys = same.map((line) => line.position);
     const xs = inferColumns(
@@ -300,6 +404,8 @@ const ruledTables = (lines: Line[], runs: TextRun[]): DetectedTable[] => {
       cells,
       verticals: xs.map(() => false),
       closed: true,
+      hasTop: true,
+      turns: 0,
       ...borderOf(same),
     });
   }

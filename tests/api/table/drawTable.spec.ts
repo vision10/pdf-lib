@@ -470,4 +470,289 @@ describe('PDFPage.drawTable()', () => {
     expect(graphics).toHaveLength(1);
     expect(graphics[0].width).toBeCloseTo(table.width);
   });
+
+  it('moves a table of a single row to a new page when it does not fit', async () => {
+    const { pdfDoc, page } = await setup();
+    const table = page.drawTable([['only', 'row']], { x: 50, y: 55 });
+    expect(pdfDoc.getPageCount()).toBe(2);
+    expect(table.page).toBe(pdfDoc.getPage(1));
+  });
+
+  it('rejects a number of header rows that is not a whole number', async () => {
+    const { page } = await setup();
+    const rows = [['a'], ['b'], ['c']];
+    for (const headerRows of [-1, 1.5]) {
+      expect(() => page.drawTable(rows, { x: 50, y: 700, headerRows })).toThrow(
+        InvalidTableError,
+      );
+    }
+  });
+
+  it('does not embed a default font for every page it adds', async () => {
+    const { pdfDoc, page } = await setup();
+    const font = await pdfDoc.embedFont(StandardFonts.TimesRoman);
+    const rows = Array.from({ length: 200 }, (_, idx) => [`row ${idx}`]);
+    page.drawTable(rows, { x: 50, y: 700, font });
+    expect(pdfDoc.getPageCount()).toBeGreaterThan(3);
+
+    const saved = await pdfDoc.save({ useObjectStreams: false });
+    const text = Buffer.from(saved).toString('latin1');
+    expect(text.match(/\/BaseFont \/Helvetica\b/g) ?? []).toHaveLength(1);
+  });
+
+  it('starts at the top of an empty page when it has no y', async () => {
+    const { page } = await setup();
+    const table = page.drawTable([['a', 'b']], { x: 50, topMargin: 30 });
+    const [fragment] = table.fragments;
+    expect(fragment.page).toBe(page);
+    expect(fragment.y + fragment.height).toBeCloseTo(800 - 30);
+  });
+
+  it('continues below what is on the page when it has no y', async () => {
+    const { page } = await setup();
+    page.drawText('Heading', { x: 50, y: 600, size: 20 });
+    page.drawRectangle({ x: 50, y: 500, width: 80, height: 40 });
+    // A background does not count as content to stay below.
+    page.drawRectangle({ x: 0, y: 0, width: 600, height: 800 });
+
+    const [fragment] = page.drawTable([['a', 'b']], { x: 50 }).fragments;
+    expect(fragment.page).toBe(page);
+    // Right below the lowest thing on the page, with nothing added.
+    expect(fragment.y + fragment.height).toBeCloseTo(500);
+  });
+
+  it('starts where moveTo left off when it has no y', async () => {
+    const { page } = await setup();
+    page.moveTo(50, 321);
+    const [fragment] = page.drawTable([['a', 'b']]).fragments;
+    expect(fragment.x).toBe(50);
+    expect(fragment.y + fragment.height).toBeCloseTo(321);
+  });
+
+  it('makes an empty page wider for a table that is given a width', async () => {
+    const { pdfDoc, page } = await setup();
+    const rows = Array.from({ length: 80 }, (_, idx) => [`row ${idx}`, 'x']);
+    const table = page.drawTable(rows, {
+      x: 50,
+      columns: [{ width: 400 }, { width: 400 }],
+      rightMargin: 40,
+    });
+    expect(page.getWidth()).toBeCloseTo(50 + 800 + 40);
+    expect(table.fragments.length).toBeGreaterThan(1);
+    // The pages it adds are as wide.
+    expect(pdfDoc.getPage(1).getWidth()).toBeCloseTo(page.getWidth());
+  });
+
+  it('does not make a page with content wider', async () => {
+    const { page } = await setup();
+    page.drawText('Already here', { x: 50, y: 700 });
+    const before = contentsOf(page);
+    expect(() =>
+      page.drawTable([['a', 'b']], { x: 50, y: 600, width: 900 }),
+    ).toThrow(InvalidTableError);
+    expect(page.getWidth()).toBe(600);
+    expect(contentsOf(page)).toBe(before);
+  });
+
+  it('repeats the footer rows at the bottom of every page', async () => {
+    const { pdfDoc, page } = await setup();
+    const rows = Array.from({ length: 100 }, (_, idx) => ({
+      id: `row ${idx}`,
+    }));
+    const table = page.drawTable(rows, {
+      x: 50,
+      y: 700,
+      columns: [{ key: 'id', header: 'Head', footer: 'Foot' }],
+    });
+    expect(table.fragments.length).toBeGreaterThan(1);
+    for (const fragment of table.fragments) {
+      const texts = await textsOf(fragment.page);
+      expect(texts.Head.y).toBeGreaterThan(texts.Foot.y);
+      // The footer is the last row of the part on this page.
+      expect(texts.Foot.y - fragment.y).toBeLessThan(15);
+    }
+    expect(pdfDoc.getPageCount()).toBe(table.fragments.length);
+  });
+
+  it('rejects a number of footer rows that is not a whole number', async () => {
+    const { page } = await setup();
+    expect(() =>
+      page.drawTable([['a'], ['b']], { x: 50, y: 700, footerRows: -1 }),
+    ).toThrow(InvalidTableError);
+  });
+
+  it('lets cells change the lines around them', async () => {
+    const { pdfDoc } = await setup();
+    const rows = [
+      ['a', 'b'],
+      ['c', 'd'],
+    ];
+    const plain = pdfDoc.addPage([600, 800]);
+    plain.drawTable(rows, { x: 50, y: 700 });
+    // One line between the rows, one between the columns.
+    expect(linesOf(plain)).toHaveLength(2);
+
+    // A cell without lines takes away its part of both.
+    const without = pdfDoc.addPage([600, 800]);
+    without.drawTable(
+      [
+        ['a', { content: 'b', border: false }],
+        ['c', 'd'],
+      ],
+      {
+        x: 50,
+        y: 700,
+      },
+    );
+    const inner = linesOf(without);
+    // The outer lines are drawn one by one once a cell changes them.
+    expect(contentsOf(without)).not.toBe(contentsOf(plain));
+    expect(inner.length).toBeGreaterThan(2);
+
+    const thick = pdfDoc.addPage([600, 800]);
+    thick.drawTable(rows, {
+      x: 50,
+      y: 700,
+      headerStyle: { border: { bottom: { width: 3, color: rgb(1, 0, 0) } } },
+    });
+    const drawn = String(thick.node.normalizedEntries().Contents);
+    expect(drawn).toBeDefined();
+    const graphics = thick
+      .extractContents()
+      .filter((asset) => asset.kind === 'graphics');
+    expect(graphics.length).toBeGreaterThan(1);
+    const { readPageContent } = await import('../../../src/api/table/content');
+    const rules = readPageContent(thick).rules.filter(
+      (rule) => rule.thickness === 3,
+    );
+    expect(rules).toHaveLength(1);
+    expect(rules[0].horizontal).toBe(true);
+    expect(rules[0].color).toEqual(rgb(1, 0, 0));
+  });
+
+  it('splits a row that is taller than a page', async () => {
+    const { pdfDoc, page } = await setup();
+    const long = Array.from({ length: 150 }, (_, idx) => `line ${idx}`).join(
+      '\n',
+    );
+    const table = page.drawTable(
+      [
+        ['Head', 'Head'],
+        [long, 'beside'],
+        ['last', 'row'],
+      ],
+      {
+        x: 50,
+        y: 700,
+        footerRows: 0,
+      },
+    );
+    expect(table.fragments.length).toBeGreaterThan(2);
+
+    const seen: string[] = [];
+    for (let idx = 0; idx < pdfDoc.getPageCount(); idx++) {
+      const texts = await textsOf(pdfDoc.getPage(idx));
+      expect(texts.Head).toBeDefined();
+      seen.push(
+        ...Object.keys(texts).filter((text) => text.startsWith('line ')),
+      );
+    }
+    // Every line is drawn once, in order.
+    expect(seen).toEqual(
+      Array.from({ length: 150 }, (_, idx) => `line ${idx}`),
+    );
+  });
+
+  it('keeps rows whole unless splitRows is set', async () => {
+    const paragraph = Array.from(
+      { length: 20 },
+      (_, idx) => `line ${idx}`,
+    ).join('\n');
+    const rows = [['Head'], ['first'], [paragraph], ['last']];
+
+    const whole = await setup();
+    const kept = whole.page.drawTable(rows, { x: 50, y: 200 });
+    expect(Object.keys(await textsOf(whole.page))).not.toContain('line 0');
+    expect(kept.fragments).toHaveLength(2);
+
+    const split = await setup();
+    split.page.drawTable(rows, { x: 50, y: 200, splitRows: true });
+    expect(Object.keys(await textsOf(split.page))).toContain('line 0');
+    expect(Object.keys(await textsOf(split.pdfDoc.getPage(1)))).toContain(
+      'line 19',
+    );
+  });
+
+  it('keeps the footer in place when a row is split after it was repeated', async () => {
+    const { page } = await setup();
+    const long = Array.from({ length: 200 }, (_, idx) => `line ${idx}`).join(
+      '\n',
+    );
+    const table = page.drawTable([['Head'], ['short'], [long], ['Foot']], {
+      x: 50,
+      y: 700,
+      footerRows: 1,
+    });
+    expect(table.fragments.length).toBeGreaterThan(2);
+    for (const fragment of table.fragments) {
+      const texts = await textsOf(fragment.page);
+      expect(texts.Foot).toBeDefined();
+      expect(texts.Foot.y - fragment.y).toBeLessThan(15);
+    }
+  });
+
+  it('calls onPageAdded for every page it adds, before drawing on it', async () => {
+    const { page } = await setup();
+    const rows = Array.from({ length: 150 }, (_, idx) => [`row ${idx}`]);
+    const added: PDFPage[] = [];
+    const table = page.drawTable(rows, {
+      x: 50,
+      y: 700,
+      onPageAdded: (newPage) => {
+        expect(contentsOf(newPage)).not.toContain('Contents');
+        added.push(newPage);
+      },
+    });
+    expect(added).toHaveLength(table.fragments.length - 1);
+    expect(added).toEqual(table.fragments.slice(1).map((f) => f.page));
+  });
+
+  it('draws pieces of text with their own appearance on one line', async () => {
+    const { pdfDoc, page, font } = await setup();
+    const bold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+    page.drawTable(
+      [[{ text: ['Total: ', { text: '115.00', font: bold }, ' EUR'] }]],
+      { x: 50, y: 700, headerRows: 0 },
+    );
+    const texts = await textsOf(page);
+    const total = texts['Total:'];
+    const amount = texts['115.00'];
+    const unit = texts.EUR;
+    expect(amount.y).toBeCloseTo(total.y);
+    expect(unit.y).toBeCloseTo(total.y);
+    expect(amount.x).toBeCloseTo(
+      total.x + font.widthOfTextAtSize('Total: ', 10),
+    );
+    // It starts with a space, right where the amount ends.
+    expect(unit.x).toBeCloseTo(amount.x + bold.widthOfTextAtSize('115.00', 10));
+  });
+
+  it('wraps pieces of text together', async () => {
+    const { pdfDoc, page } = await setup();
+    const bold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+    page.drawTable(
+      [
+        [
+          {
+            text: ['one two ', { text: 'three four', font: bold }, ' five six'],
+          },
+        ],
+      ],
+      { x: 50, y: 700, headerRows: 0, columns: [{ width: 60 }] },
+    );
+    const texts = await textsOf(page);
+    const ys = new Set(Object.values(texts).map((text) => Math.round(text.y)));
+    expect(ys.size).toBeGreaterThan(2);
+    expect(Object.keys(texts).join(' ')).toContain('three');
+  });
 });

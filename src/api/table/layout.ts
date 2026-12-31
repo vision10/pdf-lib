@@ -12,9 +12,11 @@ import {
   lineSplit,
   sum,
 } from '../../utils';
+import { isPageEmpty } from './content';
 import {
   PDFPageDrawTableOptions,
   TableCell,
+  TableCellBorder,
   TableCellOptions,
   TableCellPadding,
   TableCellStyle,
@@ -29,7 +31,14 @@ import {
 /** Absorbs rounding, so text always fits a column sized to that same text. */
 const EPSILON = 1e-3;
 
-type ResolvedStyle = Omit<TableCellStyle, 'padding'> & {
+export interface BorderSides {
+  top?: TableCellBorder;
+  right?: TableCellBorder;
+  bottom?: TableCellBorder;
+  left?: TableCellBorder;
+}
+
+type ResolvedStyle = Omit<TableCellStyle, 'padding' | 'border'> & {
   font: PDFFont;
   size: number;
   color: Color;
@@ -37,17 +46,63 @@ type ResolvedStyle = Omit<TableCellStyle, 'padding'> & {
   verticalAlignment: TableVerticalAlignment;
   wrap: boolean;
   padding: { top: number; right: number; bottom: number; left: number };
+  border: BorderSides;
 };
 
-interface TextBlock {
-  kind: 'text';
-  lines: { text: string; width: number }[];
+interface SpanStyle {
   font: PDFFont;
   size: number;
   color: Color;
-  lineHeight: number;
-  alignment: TextAlignment;
   link?: string | PDFPage;
+}
+
+/** A word, or a character of a word that is broken. */
+interface Atom {
+  text: string;
+  /** Index in the spans of its text. */
+  span: number;
+  width: number;
+  /** Without the spaces that end it: they do not count at the end of a line. */
+  trimmedWidth: number;
+}
+
+/** Text that is measured, but not yet fitted to a width. */
+interface PreparedText {
+  kind: 'text';
+  spans: SpanStyle[];
+  /** The words of each line that the text itself asks for. */
+  paragraphs: Atom[][];
+  lineHeight: number;
+  ascent: number;
+  fontHeight: number;
+  alignment: TextAlignment;
+}
+
+interface PreparedImage {
+  kind: 'image';
+  item: TableImageContent;
+  alignment: TextAlignment;
+}
+
+type Prepared = PreparedText | PreparedImage;
+
+interface Segment extends SpanStyle {
+  text: string;
+  width: number;
+}
+
+interface Line {
+  segments: Segment[];
+  width: number;
+}
+
+interface TextBlock {
+  kind: 'text';
+  lines: Line[];
+  lineHeight: number;
+  ascent: number;
+  fontHeight: number;
+  alignment: TextAlignment;
   height: number;
 }
 
@@ -81,12 +136,12 @@ export interface PlacedImage {
   height: number;
 }
 
-interface GridCell {
+export interface GridCell {
   row: number;
   column: number;
   rowSpan: number;
   colSpan: number;
-  content: (TableTextContent | TableImageContent)[];
+  items: Prepared[];
   style: ResolvedStyle;
 }
 
@@ -105,6 +160,8 @@ export interface TablePlan {
   rowHeights: number[];
   /** `owners[row][column]` is the cell covering that slot. */
   owners: GridCell[][];
+  /** The width the page has to be given for the table to fit on it. */
+  pageWidth?: number;
   placeCell(cell: GridCell, x: number, top: number, height: number): PlacedCell;
 }
 
@@ -121,6 +178,98 @@ export interface Bounds {
   height: number;
 }
 
+// ---------------------------------------------------------------------------
+// Measuring
+// ---------------------------------------------------------------------------
+
+/**
+ * Tables repeat the same words over and over, and measuring text is what
+ * laying out a table spends its time on: the widths of short strings are
+ * kept, per font, for a size of 1.
+ */
+const widthCaches = new WeakMap<PDFFont, Map<string, number>>();
+const MAX_CACHED_LENGTH = 48;
+const MAX_CACHED_WIDTHS = 20000;
+
+const measure = (font: PDFFont, size: number, text: string): number => {
+  if (text === '') return 0;
+  if (text.length > MAX_CACHED_LENGTH) {
+    return font.widthOfTextAtSize(text, size);
+  }
+  let cache = widthCaches.get(font);
+  if (!cache) widthCaches.set(font, (cache = new Map()));
+  let unit = cache.get(text);
+  if (unit === undefined) {
+    if (cache.size >= MAX_CACHED_WIDTHS) cache.clear();
+    unit = font.widthOfTextAtSize(text, 1000) / 1000;
+    cache.set(text, unit);
+  }
+  return unit * size;
+};
+
+/** What the layout of one table shares between its cells. */
+interface Context {
+  page: PDFPage;
+  /** Split a line after every word break, keeping the break with its word. */
+  words(line: string): string[];
+  heights(font: PDFFont, size: number): { full: number; ascent: number };
+  ellipsis(font: PDFFont): string;
+}
+
+const createContext = (page: PDFPage): Context => {
+  const wordBreaks = page.doc.defaultWordBreaks;
+  const breaks = wordBreaks
+    .filter((wordBreak) => wordBreak !== '')
+    .map(escapeRegExp)
+    .join('|');
+  const everyChar = wordBreaks.includes('');
+  const pattern =
+    breaks === ''
+      ? undefined
+      : new RegExp(`(?:(?!${breaks})[^])*(?:${breaks}|$)`, 'g');
+
+  const heightCache = new Map<
+    PDFFont,
+    Map<number, { full: number; ascent: number }>
+  >();
+  const ellipsisCache = new Map<PDFFont, string>();
+
+  return {
+    page,
+    words: (line) => {
+      if (line === '') return [];
+      if (everyChar) return charSplit(line);
+      if (!pattern) return [line];
+      return (line.match(pattern) ?? [line]).filter((word) => word !== '');
+    },
+    heights: (font, size) => {
+      let sizes = heightCache.get(font);
+      if (!sizes) heightCache.set(font, (sizes = new Map()));
+      let heights = sizes.get(size);
+      if (!heights) {
+        heights = {
+          full: font.heightAtSize(size),
+          ascent: font.heightAtSize(size, { descender: false }),
+        };
+        sizes.set(size, heights);
+      }
+      return heights;
+    },
+    ellipsis: (font) => {
+      let ellipsis = ellipsisCache.get(font);
+      if (ellipsis === undefined) {
+        ellipsis = font.getCharacterSet().includes(0x2026) ? '\u2026' : '...';
+        ellipsisCache.set(font, ellipsis);
+      }
+      return ellipsis;
+    },
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
 /**
  * Compute where everything in a table goes, without touching the page. All the
  * reasons a table cannot be drawn are reported from here, so that drawing never
@@ -132,47 +281,100 @@ export const planTable = (
   options: PDFPageDrawTableOptions,
   position: { x: number; y: number },
 ): TablePlan => {
-  const wordBreaks = page.doc.defaultWordBreaks;
-  const { owners, cells, rowOptions, headerRows } = buildGrid(
-    page,
+  const context = createContext(page);
+  const { owners, cells, rowOptions, headerRows, footerRows } = buildGrid(
+    context,
     rows,
     options,
   );
   const columnCount = owners[0].length;
 
   const mediaBox = page.getMediaBox();
-  const maxWidth =
-    mediaBox.x + mediaBox.width - (options.rightMargin ?? 50) - position.x;
+  const rightMargin = options.rightMargin ?? 50;
+  const pageRight = mediaBox.x + mediaBox.width;
+  const maxWidth = pageRight - rightMargin - position.x;
   const columnWidths = sizeColumns(cells, columnCount, options, maxWidth);
+  const width = sum(columnWidths);
+
+  // Only widths that were asked for can be wider than the page.
+  let pageWidth: number | undefined;
+  if (position.x + width > pageRight + EPSILON) {
+    if (!isPageEmpty(page)) {
+      throw new InvalidTableError(
+        `it is ${width.toFixed(2)} wide, but the page only has ${(pageRight - position.x).toFixed(2)} right of x = ${position.x}; a page with content is not made wider`,
+      );
+    }
+    pageWidth = position.x + width + rightMargin - mediaBox.x;
+  }
+
+  const spanWidth = (cell: GridCell) => {
+    let total = 0;
+    for (let c = cell.column; c < cell.column + cell.colSpan; c++) {
+      total += columnWidths[c];
+    }
+    return total;
+  };
 
   const blocksOf = new Map<GridCell, Block[]>();
   for (const cell of cells) {
-    const width = sum(
-      columnWidths.slice(cell.column, cell.column + cell.colSpan),
-    );
-    blocksOf.set(cell, layoutContent(cell, width, wordBreaks));
+    blocksOf.set(cell, layoutItems(context, cell, spanWidth(cell)));
   }
 
   const rowHeights = sizeRows(cells, blocksOf, rowOptions);
-  const width = sum(columnWidths);
 
-  const title = decoration(options.title, options, page, width, wordBreaks);
+  /** Cut a row in two, so that its first part is at most `height` tall. */
+  const splitRow = (row: number, height: number): boolean => {
+    const rowCells = Array.from(new Set(owners[row]));
+    if (rowCells.some((cell) => cell.rowSpan !== 1)) return false;
+
+    const parts = rowCells.map((cell) => {
+      const { top, bottom } = cell.style.padding;
+      return splitBlocks(blocksOf.get(cell)!, height - top - bottom);
+    });
+    if (!parts.some((part) => part.head.length > 0)) return false;
+
+    for (const cell of cells) if (cell.row > row) cell.row += 1;
+    const tails = rowCells.map((cell, idx): GridCell => {
+      const tail = { ...cell, row: row + 1 };
+      blocksOf.set(cell, parts[idx].head);
+      blocksOf.set(tail, parts[idx].tail);
+      return tail;
+    });
+    cells.push(...tails);
+    owners.splice(
+      row + 1,
+      0,
+      owners[row].map((owner) => tails[rowCells.indexOf(owner)]),
+    );
+
+    const tallest = (parted: GridCell[]) =>
+      Math.max(
+        ...parted.map((cell) => heightOfCell(blocksOf.get(cell)!, cell.style)),
+      );
+    rowHeights[row] = tallest(rowCells);
+    rowHeights.splice(row + 1, 0, tallest(tails));
+    return true;
+  };
+
+  const title = decoration(context, options.title, options, width);
   const continuation = decoration(
+    context,
     options.continuationText,
     options,
-    page,
     width,
-    wordBreaks,
   );
 
   const fragments = paginate({
     owners,
     rowHeights,
     headerRows,
+    footerRows,
     x: position.x,
     y: position.y,
     mediaBox,
     pageBreaks: options.pageBreaks ?? true,
+    splitRows: options.splitRows ?? false,
+    splitRow,
     topMargin: options.topMargin ?? 50,
     bottomMargin: options.bottomMargin ?? 50,
     title,
@@ -184,11 +386,12 @@ export const planTable = (
     columnWidths,
     rowHeights,
     owners,
+    pageWidth,
     placeCell: (cell, x, top, height) =>
       placeBlocks(blocksOf.get(cell)!, cell.style, {
         x,
         y: top - height,
-        width: sum(columnWidths.slice(cell.column, cell.column + cell.colSpan)),
+        width: spanWidth(cell),
         height,
       }),
   };
@@ -229,27 +432,32 @@ const layoutCell = (
   style: TableCellStyle,
   width: number,
 ) => {
+  const context = createContext(page);
   const options = toCellOptions(cell);
+  const resolved = resolveStyle(page, style, options);
   const gridCell: GridCell = {
     row: 0,
     column: 0,
     rowSpan: 1,
     colSpan: 1,
-    content: toContentList(options.content),
-    style: resolveStyle(page, style, options),
+    items: prepareItems(context, toContentList(options.content), resolved),
+    style: resolved,
   };
-  const blocks = layoutContent(gridCell, width, page.doc.defaultWordBreaks);
-  return {
-    blocks,
-    style: gridCell.style,
-    height: heightOfCell(blocks, gridCell.style),
-  };
+  const blocks = layoutItems(context, gridCell, width);
+  return { blocks, style: resolved, height: heightOfCell(blocks, resolved) };
 };
+
+const textOfContent = (item: TableTextContent): string =>
+  typeof item.text === 'string'
+    ? item.text
+    : item.text
+        .map((span) => (typeof span === 'string' ? span : span.text))
+        .join('');
 
 /** The text of a cell, without its appearance. */
 export const plainText = (cell: TableCell): string =>
   toContentList(toCellOptions(cell).content)
-    .map((item) => (isTextContent(item) ? item.text : ''))
+    .map((item) => (isTextContent(item) ? textOfContent(item) : ''))
     .filter((text) => text !== '')
     .join('\n');
 
@@ -269,7 +477,7 @@ const isTextContent = (value: unknown): value is TableTextContent =>
 const isImageContent = (value: unknown): value is TableImageContent =>
   isObject(value) && 'image' in value;
 
-const toCellOptions = (cell: TableCell): TableCellOptions => {
+export const toCellOptions = (cell: TableCell): TableCellOptions => {
   if (cell === null || cell === undefined) return {};
   if (
     typeof cell === 'string' ||
@@ -285,6 +493,14 @@ const toCellOptions = (cell: TableCell): TableCellOptions => {
   throw new InvalidTableError(`unsupported cell of type ${typeof cell}`);
 };
 
+const isSpanList = (text: unknown): boolean =>
+  Array.isArray(text) &&
+  text.every(
+    (span) =>
+      typeof span === 'string' ||
+      (isObject(span) && typeof (span as { text?: unknown }).text === 'string'),
+  );
+
 const toContentList = (
   content: TableCellOptions['content'],
 ): (TableTextContent | TableImageContent)[] => {
@@ -295,7 +511,12 @@ const toContentList = (
       return { text: String(item) };
     }
     if (item instanceof PDFImage) return { image: item };
-    if (isTextContent(item) && typeof item.text === 'string') return item;
+    if (
+      isTextContent(item) &&
+      (typeof item.text === 'string' || isSpanList(item.text))
+    ) {
+      return item;
+    }
     if (isImageContent(item) && item.image instanceof PDFImage) return item;
     throw new InvalidTableError(
       'cell content must be a string, a number, a PDFImage, { text } or { image }',
@@ -335,6 +556,21 @@ const toPadding = (padding: TableCellPadding = 4) =>
         left: padding.left ?? 4,
       };
 
+const NO_BORDERS: BorderSides = {};
+
+const toBorderSides = (border: TableCellStyle['border']): BorderSides => {
+  if (border === undefined) return NO_BORDERS;
+  const isSides =
+    isObject(border) &&
+    ('top' in border ||
+      'right' in border ||
+      'bottom' in border ||
+      'left' in border);
+  if (isSides) return border as BorderSides;
+  const side = border as TableCellBorder;
+  return { top: side, right: side, bottom: side, left: side };
+};
+
 const STYLE_KEYS: (keyof TableCellStyle)[] = [
   'font',
   'size',
@@ -346,6 +582,7 @@ const STYLE_KEYS: (keyof TableCellStyle)[] = [
   'backgroundColor',
   'backgroundOpacity',
   'wrap',
+  'border',
 ];
 
 const resolveStyle = (
@@ -369,6 +606,7 @@ const resolveStyle = (
     verticalAlignment: style.verticalAlignment ?? TableVerticalAlignment.Top,
     wrap: style.wrap ?? true,
     padding: toPadding(style.padding),
+    border: toBorderSides(style.border),
   };
 };
 
@@ -378,20 +616,37 @@ const assertSpan = (value: number, name: string) => {
   }
 };
 
+const assertRowCount = (value: number, name: string) => {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new InvalidTableError(`${name} must be a whole number, 0 or more`);
+  }
+};
+
 const buildGrid = (
-  page: PDFPage,
+  context: Context,
   rows: TableRow[],
   options: PDFPageDrawTableOptions,
 ) => {
+  const { page } = context;
   const { columns = [] } = options;
   const rowOptions = rows.map((row) => toRowOptions(row, options));
   if (columns.some((column) => column.header !== undefined)) {
     rowOptions.unshift({ cells: columns.map((column) => column.header) });
   }
+  const hasFooterRow = columns.some((column) => column.footer !== undefined);
+  if (hasFooterRow) {
+    rowOptions.push({ cells: columns.map((column) => column.footer) });
+  }
   if (rowOptions.length === 0) throw new InvalidTableError('it has no rows');
 
   const rowCount = rowOptions.length;
-  const headerRows = Math.min(options.headerRows ?? 1, rowCount);
+  const { headerRows: wantedHeaderRows = 1 } = options;
+  const { footerRows: wantedFooterRows = hasFooterRow ? 1 : 0 } = options;
+  assertRowCount(wantedHeaderRows, 'headerRows');
+  assertRowCount(wantedFooterRows, 'footerRows');
+  const footerRows = Math.min(wantedFooterRows, rowCount);
+  const headerRows = Math.min(wantedHeaderRows, rowCount - footerRows);
+  const footerStart = rowCount - footerRows;
 
   const slots: (GridCell | undefined)[][] = rowOptions.map(() => []);
   const cells: GridCell[] = [];
@@ -405,22 +660,31 @@ const buildGrid = (
     assertSpan(rowSpan, 'rowSpan');
 
     const isHeader = row < headerRows;
-    const isAlternate = !isHeader && (row - headerRows) % 2 === 1;
+    const isFooter = row >= footerStart;
+    const isAlternate = !isHeader && !isFooter && (row - headerRows) % 2 === 1;
+    // Cells do not reach out of the part of the table they are in.
+    const sectionEnd = isHeader
+      ? headerRows
+      : isFooter
+        ? rowCount
+        : footerStart;
+    const style = resolveStyle(
+      page,
+      options,
+      columns[column],
+      isAlternate ? options.alternateRowStyle : undefined,
+      isHeader ? options.headerStyle : undefined,
+      isFooter ? options.footerStyle : undefined,
+      rowOptions[row],
+      cell,
+    );
     const gridCell: GridCell = {
       row,
       column,
-      rowSpan: Math.min(rowSpan, (isHeader ? headerRows : rowCount) - row),
+      rowSpan: Math.min(rowSpan, sectionEnd - row),
       colSpan: colSpan === -1 ? 1 : colSpan,
-      content: toContentList(cell.content),
-      style: resolveStyle(
-        page,
-        options,
-        columns[column],
-        isAlternate ? options.alternateRowStyle : undefined,
-        isHeader ? options.headerStyle : undefined,
-        rowOptions[row],
-        cell,
-      ),
+      items: prepareItems(context, toContentList(cell.content), style),
+      style,
     };
     if (colSpan === -1) toEnd.push(gridCell);
     occupy(gridCell);
@@ -463,7 +727,13 @@ const buildGrid = (
     }
   }
 
-  return { owners: slots as GridCell[][], cells, rowOptions, headerRows };
+  return {
+    owners: slots as GridCell[][],
+    cells,
+    rowOptions,
+    headerRows,
+    footerRows,
+  };
 };
 
 // ---------------------------------------------------------------------------
@@ -489,22 +759,28 @@ const sizeColumns = (
   const min: number[] = fixed.map((width) => width ?? 0);
   const max = min.slice();
 
-  const bySpan = cells.slice().sort((a, b) => a.colSpan - b.colSpan);
-  for (const cell of bySpan) {
-    const spanned = min
-      .map((_, idx) => idx)
-      .slice(cell.column, cell.column + cell.colSpan);
-    const growable = spanned.filter(isAuto);
-    if (growable.length === 0) continue;
-
+  const grow = (widths: number[], cell: GridCell, target: number) => {
+    const end = cell.column + cell.colSpan;
+    let missing = target;
+    let growable = 0;
+    for (let idx = cell.column; idx < end; idx++) {
+      missing -= widths[idx];
+      if (isAuto(idx)) growable += 1;
+    }
+    if (missing <= 0 || growable === 0) return;
+    for (let idx = cell.column; idx < end; idx++) {
+      if (isAuto(idx)) widths[idx] += missing / growable;
+    }
+  };
+  // Cells of one column first: the wider ones share what is still missing.
+  const single = cells.filter((cell) => cell.colSpan === 1);
+  const spanning = cells
+    .filter((cell) => cell.colSpan > 1)
+    .sort((a, b) => a.colSpan - b.colSpan);
+  for (const cell of [...single, ...spanning]) {
     const needed = intrinsicWidths(cell);
-    const grow = (widths: number[], target: number) => {
-      const missing = target - sum(spanned.map((idx) => widths[idx]));
-      if (missing <= 0) return;
-      for (const idx of growable) widths[idx] += missing / growable.length;
-    };
-    grow(min, needed.min);
-    grow(max, needed.max);
+    grow(min, cell, needed.min);
+    grow(max, cell, needed.max);
   }
   for (const idx of autoColumns) max[idx] = Math.max(max[idx], min[idx]);
 
@@ -534,27 +810,31 @@ const sizeColumns = (
   return widths;
 };
 
-const intrinsicWidths = ({ content, style }: GridCell) => {
+const intrinsicWidths = ({ items, style }: GridCell) => {
   const padding = style.padding.left + style.padding.right;
   let min = 0;
   let max = 0;
-  for (const item of content) {
-    if (isImageContent(item)) {
-      const { width } = imageSize(item, Infinity);
+  for (const item of items) {
+    if (item.kind === 'image') {
+      const { width } = imageSize(item.item, Infinity);
       max = Math.max(max, width);
       min = Math.max(min, Math.min(width, 20));
       continue;
     }
-    const font = item.font ?? style.font;
-    const size = item.size ?? style.size;
-    for (const line of lineSplit(cleanText(item.text))) {
-      max = Math.max(max, font.widthOfTextAtSize(line, size));
-      if (!style.wrap) continue;
-      for (const word of line.split(' ')) {
-        min = Math.max(min, font.widthOfTextAtSize(word, size));
+    let widest = 0;
+    for (const atoms of item.paragraphs) {
+      let line = 0;
+      for (let idx = 0; idx < atoms.length; idx++) {
+        const atom = atoms[idx];
+        line += idx === atoms.length - 1 ? atom.trimmedWidth : atom.width;
+        if (style.wrap) min = Math.max(min, atom.trimmedWidth);
       }
+      widest = Math.max(widest, line);
     }
-    if (!style.wrap) min = Math.max(min, Math.min(max, size * 2));
+    max = Math.max(max, widest);
+    if (!style.wrap) {
+      min = Math.max(min, Math.min(widest, item.spans[0].size * 2));
+    }
   }
   return { min: min + padding, max: max + padding };
 };
@@ -565,8 +845,16 @@ const sizeRows = (
   rowOptions: TableRowOptions[],
 ): number[] => {
   const heights = rowOptions.map((row) => row.minHeight ?? 0);
-  const bySpan = cells.slice().sort((a, b) => a.rowSpan - b.rowSpan);
-  for (const cell of bySpan) {
+  const spanning: GridCell[] = [];
+  for (const cell of cells) {
+    if (cell.rowSpan > 1) {
+      spanning.push(cell);
+      continue;
+    }
+    const needed = heightOfCell(blocksOf.get(cell)!, cell.style);
+    if (needed > heights[cell.row]) heights[cell.row] = needed;
+  }
+  for (const cell of spanning.sort((a, b) => a.rowSpan - b.rowSpan)) {
     const needed = heightOfCell(blocksOf.get(cell)!, cell.style);
     const last = cell.row + cell.rowSpan;
     const missing = needed - sum(heights.slice(cell.row, last));
@@ -579,8 +867,11 @@ const sizeRows = (
 // Cell content
 // ---------------------------------------------------------------------------
 
-const heightOfCell = (blocks: Block[], { padding }: ResolvedStyle) =>
-  sum(blocks.map((block) => block.height)) + padding.top + padding.bottom;
+const heightOfCell = (blocks: Block[], { padding }: ResolvedStyle) => {
+  let height = padding.top + padding.bottom;
+  for (const block of blocks) height += block.height;
+  return height;
+};
 
 const imageSize = (
   { image, width, height }: TableImageContent,
@@ -593,123 +884,257 @@ const imageSize = (
   return { width: w * scale, height: h * scale };
 };
 
-const layoutContent = (
-  { content, style, column }: GridCell,
+const makeAtom = (text: string, span: number, style: SpanStyle): Atom => {
+  const width = measure(style.font, style.size, text);
+  const trimmed = text.trimEnd();
+  return {
+    text,
+    span,
+    width,
+    trimmedWidth:
+      trimmed.length === text.length
+        ? width
+        : measure(style.font, style.size, trimmed),
+  };
+};
+
+const prepareItems = (
+  context: Context,
+  content: (TableTextContent | TableImageContent)[],
+  style: ResolvedStyle,
+): Prepared[] =>
+  content.map((item): Prepared => {
+    const alignment = item.alignment ?? style.alignment;
+    if (isImageContent(item)) return { kind: 'image', item, alignment };
+
+    const inputs =
+      typeof item.text === 'string'
+        ? [{ text: item.text }]
+        : item.text.map((span) =>
+            typeof span === 'string' ? { text: span } : span,
+          );
+    if (inputs.length === 0) inputs.push({ text: '' });
+
+    const spans: SpanStyle[] = [];
+    const paragraphs: Atom[][] = [[]];
+    let fontHeight = 0;
+    let ascent = 0;
+    inputs.forEach((input, idx) => {
+      const own = input as Partial<SpanStyle>;
+      const span: SpanStyle = {
+        font: own.font ?? item.font ?? style.font,
+        size: own.size ?? item.size ?? style.size,
+        color: own.color ?? item.color ?? style.color,
+        link: own.link ?? item.link,
+      };
+      spans.push(span);
+      const heights = context.heights(span.font, span.size);
+      fontHeight = Math.max(fontHeight, heights.full);
+      ascent = Math.max(ascent, heights.ascent);
+
+      lineSplit(cleanText(input.text)).forEach((line, lineIdx) => {
+        if (lineIdx > 0) paragraphs.push([]);
+        const paragraph = paragraphs[paragraphs.length - 1];
+        for (const word of context.words(line)) {
+          paragraph.push(makeAtom(word, idx, span));
+        }
+      });
+    });
+
+    return {
+      kind: 'text',
+      spans,
+      paragraphs,
+      lineHeight: item.lineHeight ?? style.lineHeight ?? fontHeight * 1.2,
+      ascent,
+      fontHeight,
+      alignment,
+    };
+  });
+
+const layoutItems = (
+  context: Context,
+  { items, style, column }: GridCell,
   width: number,
-  wordBreaks: string[],
 ): Block[] => {
+  if (items.length === 0) return [];
   const available = width - style.padding.left - style.padding.right;
-  if (content.length > 0 && available <= 0) {
+  if (available <= 0) {
     throw new InvalidTableError(
       `column ${column} is too narrow for the padding of its cells`,
     );
   }
 
-  return content.map((item): Block => {
-    const alignment = item.alignment ?? style.alignment;
-    if (isImageContent(item)) {
-      const size = imageSize(item, available);
-      return { kind: 'image', image: item.image, alignment, ...size };
+  return items.map((item): Block => {
+    if (item.kind === 'image') {
+      const size = imageSize(item.item, available);
+      return {
+        kind: 'image',
+        image: item.item.image,
+        alignment: item.alignment,
+        ...size,
+      };
     }
-    return layoutText(item, style, alignment, available, wordBreaks);
+
+    const lines: Line[] = [];
+    for (const atoms of item.paragraphs) {
+      if (style.wrap) {
+        for (const line of wrapAtoms(atoms, available, item.spans)) {
+          lines.push(toLine(line, item.spans));
+        }
+      } else {
+        lines.push(truncateLine(context, atoms, available, item.spans));
+      }
+    }
+    const { lineHeight, ascent, fontHeight, alignment } = item;
+    return {
+      kind: 'text',
+      lines,
+      lineHeight,
+      ascent,
+      fontHeight,
+      alignment,
+      height: lines.length * lineHeight,
+    };
   });
-};
-
-const layoutText = (
-  item: TableTextContent,
-  style: ResolvedStyle,
-  alignment: TextAlignment,
-  maxWidth: number,
-  wordBreaks: string[],
-): TextBlock => {
-  const font = item.font ?? style.font;
-  const size = item.size ?? style.size;
-  const measure = (text: string) => font.widthOfTextAtSize(text, size);
-  const lineHeight =
-    item.lineHeight ?? style.lineHeight ?? font.heightAtSize(size) * 1.2;
-
-  const lines: string[] = [];
-  for (const line of lineSplit(cleanText(item.text))) {
-    if (style.wrap) {
-      lines.push(...wrapLine(line, maxWidth, wordBreaks, measure));
-    } else lines.push(truncateLine(line, maxWidth, font, measure));
-  }
-
-  return {
-    kind: 'text',
-    lines: lines.map((text) => ({ text, width: measure(text) })),
-    font,
-    size,
-    color: item.color ?? style.color,
-    lineHeight,
-    alignment,
-    link: item.link,
-    height: lines.length * lineHeight,
-  };
 };
 
 /**
  * Unlike `breakTextIntoLines`, this keeps empty lines, does not leave trailing
  * spaces that would shift aligned text, and breaks words that are too long.
  */
-const wrapLine = (
-  text: string,
+const wrapAtoms = (
+  atoms: Atom[],
   maxWidth: number,
-  wordBreaks: string[],
-  measure: (text: string) => number,
-): string[] => {
-  const fits = (line: string) => measure(line.trimEnd()) <= maxWidth + EPSILON;
-  if (fits(text)) return [text.trimEnd()];
-
-  // Split after every word break, keeping the break with the word before it.
-  const breaks = wordBreaks
-    .filter((wordBreak) => wordBreak !== '')
-    .map(escapeRegExp)
-    .join('|');
-  const words = wordBreaks.includes('')
-    ? charSplit(text)
-    : breaks === ''
-      ? [text]
-      : (text.match(
-          new RegExp(`(?:(?!${breaks})[^])*(?:${breaks}|$)`, 'g'),
-        ) ?? [text]);
-
-  const lines: string[] = [];
-  let line = '';
-  const add = (part: string) => {
-    if (line !== '' && !fits(line + part)) {
-      lines.push(line.trimEnd());
-      line = '';
+  spans: SpanStyle[],
+): Atom[][] => {
+  const limit = maxWidth + EPSILON;
+  const lines: Atom[][] = [];
+  let line: Atom[] = [];
+  let width = 0;
+  const add = (atom: Atom) => {
+    if (line.length > 0 && width + atom.trimmedWidth > limit) {
+      lines.push(line);
+      line = [];
+      width = 0;
     }
-    line += part;
+    line.push(atom);
+    width += atom.width;
   };
-  for (const word of words) {
-    if (fits(word)) add(word);
-    else charSplit(word).forEach(add);
+  for (const atom of atoms) {
+    if (atom.trimmedWidth <= limit) add(atom);
+    else {
+      for (const char of charSplit(atom.text)) {
+        add(makeAtom(char, atom.span, spans[atom.span]));
+      }
+    }
   }
-  lines.push(line.trimEnd());
+  lines.push(line);
   return lines;
 };
 
+/** Join the words of a line into the pieces that share an appearance. */
+const toLine = (atoms: Atom[], spans: SpanStyle[], suffix = ''): Line => {
+  const pieces: { span: number; text: string }[] = [];
+  for (const atom of atoms) {
+    const last = pieces[pieces.length - 1];
+    if (last && last.span === atom.span) last.text += atom.text;
+    else pieces.push({ span: atom.span, text: atom.text });
+  }
+  // Spaces at the end of a line would shift text that is not left-aligned.
+  while (pieces.length > 0) {
+    const last = pieces[pieces.length - 1];
+    last.text = last.text.trimEnd();
+    if (last.text !== '') break;
+    pieces.pop();
+  }
+  if (suffix !== '') {
+    if (pieces.length === 0) {
+      pieces.push({ span: atoms[0]?.span ?? 0, text: '' });
+    }
+    pieces[pieces.length - 1].text += suffix;
+  }
+
+  const segments = pieces.map(({ span, text }): Segment => {
+    const style = spans[span];
+    return { ...style, text, width: measure(style.font, style.size, text) };
+  });
+  let width = 0;
+  for (const segment of segments) width += segment.width;
+  return { segments, width };
+};
+
 const truncateLine = (
-  text: string,
+  context: Context,
+  atoms: Atom[],
   maxWidth: number,
-  font: PDFFont,
-  measure: (text: string) => number,
-): string => {
-  if (measure(text) <= maxWidth + EPSILON) return text;
-  const ellipsis = font.getCharacterSet().includes(0x2026) ? '\u2026' : '...';
-  const chars = charSplit(text);
+  spans: SpanStyle[],
+): Line => {
+  const whole = toLine(atoms, spans);
+  if (whole.width <= maxWidth + EPSILON) return whole;
+
+  const chars: Atom[] = [];
+  for (const atom of atoms) {
+    for (const char of charSplit(atom.text)) {
+      chars.push({ text: char, span: atom.span, width: 0, trimmedWidth: 0 });
+    }
+  }
+  const cut = (length: number) => {
+    const kept = chars.slice(0, length);
+    const span = (kept[kept.length - 1] ?? chars[0]).span;
+    const line = toLine(kept, spans, context.ellipsis(spans[span].font));
+    return line;
+  };
   let low = 0;
   let high = chars.length;
-  const cut = (length: number) =>
-    chars.slice(0, length).join('').trimEnd() + ellipsis;
   while (low < high) {
     const middle = Math.ceil((low + high) / 2);
-    if (measure(cut(middle)) <= maxWidth) low = middle;
+    if (cut(middle).width <= maxWidth) low = middle;
     else high = middle - 1;
   }
-  return cut(low);
+  return low === 0
+    ? toLine(
+        [{ ...chars[0], text: '' }],
+        spans,
+        context.ellipsis(spans[chars[0].span].font),
+      )
+    : cut(low);
+};
+
+/** The blocks that fit in `room`, and the ones that are left over. */
+const splitBlocks = (blocks: Block[], room: number) => {
+  const head: Block[] = [];
+  const tail: Block[] = [];
+  let left = room + EPSILON;
+  let open = true;
+  for (const block of blocks) {
+    if (open && block.height <= left) {
+      head.push(block);
+      left -= block.height;
+      continue;
+    }
+    if (open && block.kind === 'text') {
+      const count = Math.floor(left / block.lineHeight);
+      if (count > 0) {
+        const { lines, lineHeight } = block;
+        head.push({
+          ...block,
+          lines: lines.slice(0, count),
+          height: count * lineHeight,
+        });
+        tail.push({
+          ...block,
+          lines: lines.slice(count),
+          height: (lines.length - count) * lineHeight,
+        });
+        open = false;
+        continue;
+      }
+    }
+    open = false;
+    tail.push(block);
+  }
+  return { head, tail };
 };
 
 const alignedX = (
@@ -748,14 +1173,16 @@ const placeBlocks = (
       continue;
     }
 
-    const { font, size, color, link, lineHeight } = block;
-    const ascent = font.heightAtSize(size, { descender: false });
-    const leading = lineHeight - font.heightAtSize(size);
-    for (const { text, width } of block.lines) {
-      const x = alignedX(block.alignment, left, available, width);
+    const { lineHeight, ascent, fontHeight } = block;
+    const leading = lineHeight - fontHeight;
+    for (const line of block.lines) {
+      let x = alignedX(block.alignment, left, available, line.width);
       const y = top - leading / 2 - ascent;
-      if (text !== '') {
-        placed.texts.push({ text, x, y, width, font, size, color, link });
+      for (const { text, width, font, size, color, link } of line.segments) {
+        if (text !== '') {
+          placed.texts.push({ text, x, y, width, font, size, color, link });
+        }
+        x += width;
       }
       top -= lineHeight;
     }
@@ -774,27 +1201,29 @@ interface Decoration {
 
 /** The title and the continuation text are cells as wide as the table. */
 const decoration = (
+  context: Context,
   content: string | TableTextContent | undefined,
   options: PDFPageDrawTableOptions,
-  page: PDFPage,
   width: number,
-  wordBreaks: string[],
 ): Decoration | undefined => {
   if (content === undefined) return undefined;
   const { font, size, color } = options;
-  const style = resolveStyle(page, {
+  const style = resolveStyle(context.page, {
     font,
     size,
     color,
     alignment: TextAlignment.Center,
     padding: { left: 0, right: 0 },
   });
-  const cell = { row: 0, column: 0, rowSpan: 1, colSpan: 1, style };
-  const blocks = layoutContent(
-    { ...cell, content: toContentList(content) },
-    width,
-    wordBreaks,
-  );
+  const cell: GridCell = {
+    row: 0,
+    column: 0,
+    rowSpan: 1,
+    colSpan: 1,
+    items: prepareItems(context, toContentList(content), style),
+    style,
+  };
+  const blocks = layoutItems(context, cell, width);
   const height = heightOfCell(blocks, style);
   return {
     height,
@@ -807,29 +1236,46 @@ const paginate = (table: {
   owners: GridCell[][];
   rowHeights: number[];
   headerRows: number;
+  footerRows: number;
   x: number;
   y: number;
   mediaBox: Bounds;
   pageBreaks: boolean;
+  splitRows: boolean;
+  splitRow(row: number, height: number): boolean;
   topMargin: number;
   bottomMargin: number;
   title?: Decoration;
   continuation?: Decoration;
 }): Fragment[] => {
-  const { owners, rowHeights, headerRows, mediaBox, title, continuation } =
-    table;
-  const heightOf = (rows: number[]) => sum(rows.map((row) => rowHeights[row]));
+  const { owners, rowHeights, headerRows, footerRows, mediaBox } = table;
+  const { title, continuation } = table;
+  const heightOf = (rows: number[]) => {
+    let height = 0;
+    for (const row of rows) height += rowHeights[row];
+    return height;
+  };
+  const range = (from: number, to: number) =>
+    Array.from({ length: Math.max(0, to - from) }, (_, idx) => from + idx);
 
-  const header = rowHeights.map((_, row) => row).slice(0, headerRows);
+  const header = range(0, headerRows);
+  // Rows are added when one is split: the footer rows are always the last.
+  const footer = () => range(rowHeights.length - footerRows, rowHeights.length);
   // Rows joined by a rowSpan have to stay on the same page.
   const groups: number[][] = [];
-  for (let row = headerRows; row < rowHeights.length; row++) {
+  for (let row = headerRows; row < rowHeights.length - footerRows; row++) {
     const joined =
       row > headerRows &&
       owners[row].some((cell, column) => cell === owners[row - 1][column]);
     if (joined) groups[groups.length - 1].push(row);
     else groups.push([row]);
   }
+  const footerHeight = heightOf(footer());
+  const repeated = heightOf(header) + footerHeight;
+  const continuationHeight = continuation?.height ?? 0;
+  /** What a page that has nothing but the table has room for. */
+  const fullPage =
+    mediaBox.height - table.topMargin - table.bottomMargin - continuationHeight;
 
   const fragments: Fragment[] = [];
   let next = 0;
@@ -850,13 +1296,15 @@ const paginate = (table: {
     const titleHeight = titleDue?.height ?? 0;
     const available = top - titleHeight - bottom;
     const rest = groups.slice(next).flat();
-    const needed = heightOf(header) + heightOf(rest);
+    const needed = repeated + heightOf(rest);
 
+    // The footer rows are added at the end: splitting a row moves them.
     const push = (rows: number[], isLast: boolean) => {
       const texts = titleDue?.place(x, top) ?? [];
       const tableTop = top - titleHeight;
       if (!isLast && continuation) {
-        texts.push(...continuation.place(x, tableTop - heightOf(rows)));
+        const height = heightOf(rows) + footerHeight;
+        texts.push(...continuation.place(x, tableTop - height));
       }
       fragments.push({ pageOffset, x, top: tableTop, rows, texts });
       titleDue = undefined;
@@ -864,6 +1312,8 @@ const paginate = (table: {
 
     if (needed <= available + EPSILON) {
       push([...header, ...rest], true);
+      const footerRows = footer();
+      for (const fragment of fragments) fragment.rows.push(...footerRows);
       return fragments;
     }
     if (!table.pageBreaks) {
@@ -871,29 +1321,46 @@ const paginate = (table: {
     }
 
     const rows = header.slice();
-    const limit = available - (continuation?.height ?? 0) + EPSILON;
+    const limit = available - continuationHeight + EPSILON;
+    let room = limit - repeated;
     let end = next;
-    while (
-      end < groups.length &&
-      heightOf(rows) + heightOf(groups[end]) <= limit
-    ) {
+    while (end < groups.length && heightOf(groups[end]) <= room) {
+      room -= heightOf(groups[end]);
       rows.push(...groups[end++]);
+    }
+
+    // The row that does not fit goes to the next page whole, unless it would
+    // not fit there either, or rows may be split.
+    const group = groups[end];
+    if (group?.length === 1) {
+      const [row] = group;
+      const fitsNowhere =
+        repeated + rowHeights[row] > fullPage - titleHeight + EPSILON;
+      if ((table.splitRows || fitsNowhere) && table.splitRow(row, room)) {
+        rows.push(row);
+        for (let idx = end + 1; idx < groups.length; idx++) {
+          groups[idx] = groups[idx].map((later) => later + 1);
+        }
+        groups.splice(end + 1, 0, [row + 1]);
+        end += 1;
+      }
     }
 
     if (end > next) {
       push(rows, false);
       next = end;
-    } else if (pageOffset > 0 || groups.length === 0) {
+    } else if (pageOffset > 0) {
       const tooTall = groups[next] ?? [];
       throw new TableOverflowError(
         tooTall.length > 0
-          ? `Row ${tooTall[0]}, with the rows it is joined to and the header rows,`
-          : 'The header of the table',
-        heightOf(header) + heightOf(tooTall),
+          ? `Row ${tooTall[0]}, with the rows it is joined to and the rows that are repeated,`
+          : 'The header and the footer of the table',
+        repeated + heightOf(tooTall),
         limit,
       );
     }
-    // Otherwise not a single row fits below other content: start on a new page.
+    // Otherwise nothing fits below what is already on the first page, or the
+    // page is full: go on at the top of a new page.
     turnPage();
   }
 };
